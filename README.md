@@ -107,3 +107,7 @@ piazza drop cs101 --yes                                        # drop (unenroll 
   - `3`: authentication error (missing/expired/invalid session)
   - `4`: Piazza API or network error
   - `130`: cancelled by user
+
+## Disclaimer
+
+This is an unofficial, independent project and is not affiliated with, endorsed by, or supported by Piazza Technologies, Inc. It interacts with Piazza's unofficial internal API, which may change without notice.
