@@ -1,16 +1,28 @@
-# piazza-cli
+# piazza-cli (`piazza`)
 
-Lightweight, cross-platform Python CLI for Piazza (read and write). Talks directly to Piazza's internal JSON-RPC API (`/logic/api`) using `httpx`.
+Lightweight, cross-platform Python CLI (Windows, macOS, Linux) for Piazza (read and write). Talks directly to Piazza's internal JSON-RPC API (`/logic/api`) using `httpx`.
 
 ## Install
 
-```bash
-# Editable local install with uv
-uv tool install --editable .
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or `pipx` / `pip`):
 
-# Optional browser cookie import support
-uv tool install --editable ".[browser]"
+```bash
+# Install directly from GitHub (recommended, no clone needed)
+uv tool install git+https://github.com/SaharZo321/piazza-cli.git
+
+# With optional browser cookie import support (--browser)
+uv tool install "piazza-cli[browser] @ git+https://github.com/SaharZo321/piazza-cli.git"
+
+# Or with pipx / pip
+pipx install git+https://github.com/SaharZo321/piazza-cli.git
+
+# Or clone and install locally
+git clone https://github.com/SaharZo321/piazza-cli.git
+cd piazza-cli
+uv tool install .
 ```
+
+Both `piazza-cli` and the short alias `piazza` are installed.
 
 ## Authentication
 
