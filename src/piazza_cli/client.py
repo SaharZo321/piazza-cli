@@ -83,6 +83,25 @@ def _looks_like_auth_error(error_value: Any) -> bool:
     return any(marker in text for marker in auth_markers)
 
 
+def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
+    if not secrets:
+        return value
+    if isinstance(value, str):
+        out = value
+        for secret in secrets:
+            if secret:
+                out = out.replace(secret, "<redacted>")
+        return out
+    if isinstance(value, list):
+        return [_redact_secrets(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_redact_secrets(k, secrets) if isinstance(k, str) else k): _redact_secrets(v, secrets)
+            for k, v in value.items()
+        }
+    return value
+
+
 def _safe_error_text(error_value: Any, *, max_len: int = 240) -> str:
     text = " ".join(str(error_value or "").split())
     text = _SENSITIVE_PARAM_RE.sub(r"\1<redacted>", text)
@@ -440,6 +459,7 @@ class PiazzaClient:
         nid: str | None = None,
         nid_key: str = "nid",
         api_type: str = "logic",
+        redact: tuple[str, ...] = (),
     ) -> Any:
         """Call a Piazza RPC method on /logic/api or /main/api."""
         if not self.cookies and not any(self._client.cookies.jar):
@@ -500,7 +520,10 @@ class PiazzaClient:
         if error:
             if _looks_like_auth_error(error):
                 raise AuthError("Piazza session is not authenticated or has expired. Run `piazza auth login`.")
-            raise PiazzaError(f"Piazza API error for {method}: {_safe_error_text(error)}")
+            raw_error: Any = _redact_secrets(error, redact) if redact else error
+            if redact and not isinstance(raw_error, (str, list, dict)):
+                raw_error = _redact_secrets(str(raw_error), redact)
+            raise PiazzaError(f"Piazza API error for {method}: {_safe_error_text(raw_error)}")
 
         if "result" not in body:
             raise PiazzaError(f"Unexpected Piazza response shape for {method} (missing 'result').")
@@ -625,3 +648,39 @@ class PiazzaClient:
 
     def content_delete(self, nid: str, post_id: str) -> Any:
         return self.rpc("content.delete", {"cid": post_id}, nid=nid)
+
+    def find_school(self, email: str) -> dict[str, Any]:
+        result = self.rpc("network.find_school", {"email": email})
+        if isinstance(result, dict):
+            return result
+        return {}
+
+    def filter_schools(self, name: str) -> dict[str, Any]:
+        result = self.rpc("network.filter_schools", {"name": name})
+        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+            raise PiazzaError("Unexpected network.filter_schools response from Piazza.")
+        return result
+
+    def filter_classes(self, school_email: str, term: str, query: str) -> dict[str, Any]:
+        result = self.rpc("network.filter_classes", {"email": school_email, "term": term, "str": query})
+        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+            raise PiazzaError("Unexpected network.filter_classes response from Piazza.")
+        return result
+
+    def join_network(self, params: dict[str, Any]) -> Any:
+        raw_codes = params.get("codes") if isinstance(params, dict) else None
+        redact = (
+            tuple(str(v) for v in raw_codes.values() if isinstance(v, str) and v)
+            if isinstance(raw_codes, dict)
+            else ()
+        )
+        result = self.rpc("network.join", params, redact=redact)
+        if result in (None, False, "") or (isinstance(result, (dict, list)) and not result):
+            raise PiazzaError("Piazza network.join did not acknowledge enrollment.")
+        return result
+
+    def drop_network(self, nid: str) -> Any:
+        result = self.rpc("network.drop", {"nid": nid})
+        if result in (None, False, "") or (isinstance(result, (dict, list)) and not result):
+            raise PiazzaError("Piazza network.drop did not acknowledge class removal.")
+        return result

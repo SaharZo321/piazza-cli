@@ -1,6 +1,6 @@
 [project]
 name = "piazza-cli"
-version = "1.0.0"
+version = "1.1.0"
 description = "Lightweight cross-platform CLI for Piazza (read and write)"
 readme = "README.md"
 license = "MIT"

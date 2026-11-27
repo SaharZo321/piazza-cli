@@ -282,3 +282,281 @@ def test_dump_json_escapes_unicode_on_non_utf8_stdout(monkeypatch: pytest.Monkey
     # Must be pure ASCII so CP1252 pipes on Windows never raise UnicodeEncodeError
     out.encode("cp1252")
     assert json.loads(out)["subject"] == "שלום עולם café"
+
+
+@respx.mock
+def test_browse_enroll_and_drop_cli_safety_and_execution(
+    logged_in_config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    writes: list[tuple[str, dict[str, Any]]] = []
+    enrolled_extra: list[dict[str, Any]] = []
+    mode = {"find_school": "ok", "cnt": 40, "join_res": "IS_REG", "drop_res": "OK", "join_err": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        params = body.get("params", {})
+        calls.append((method, params))
+        if method == "user.status":
+            if mode["find_school"] == "auth_err":
+                return httpx.Response(401, json={"error": "Not logged in"})
+            status = dict(SAMPLE_STATUS)
+            nets = list(SAMPLE_STATUS["networks"]) + list(enrolled_extra)
+            if mode["find_school"] == "fallback_whitespace":
+                nets = [
+                    {**SAMPLE_STATUS["networks"][0], "school": "   "},
+                    {**SAMPLE_STATUS["networks"][0], "id": "net_other", "school": "Example U"},
+                ]
+            status["networks"] = nets
+            return httpx.Response(200, json={"result": status, "error": None})
+        if method == "network.find_school":
+            if mode["find_school"] == "rpc_err":
+                return httpx.Response(200, json={"result": None, "error": "No school for email"})
+            if mode["find_school"] == "fallback_whitespace":
+                return httpx.Response(200, json={"result": {}, "error": None})
+            return httpx.Response(
+                200,
+                json={"result": {"school_id": "sch_1", "school": "example.edu", "name": "Example [/b] U"}, "error": None},
+            )
+        if method == "network.filter_schools":
+            q = params.get("name", "")
+            if q == "Ambig":
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "total": 2,
+                            "list": [
+                                {"id": "s1", "raw_name": "Alpha U", "email": "alpha.edu"},
+                                {"id": "s2", "raw_name": "Alpha Tech", "email": "alphatech.edu"},
+                            ],
+                        },
+                        "error": None,
+                    },
+                )
+            if q == "Missing":
+                return httpx.Response(200, json={"result": {"total": 0, "list": []}, "error": None})
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "total": 1,
+                        "list": [{"id": "sch_1", "raw_name": "Example U", "email": "example.edu"}],
+                    },
+                    "error": None,
+                },
+            )
+        if method == "network.filter_classes":
+            if params.get("str") == "nothing":
+                return httpx.Response(200, json={"result": {"total": 0, "list": []}, "error": None})
+            if mode["cnt"] == "overflow":
+                return httpx.Response(
+                    200,
+                    content=(
+                        b'{"result":{"total":1,"list":[{"id":"net_new99","course_number":"CS 202",'
+                        b'"course_name":"Systems","prof":"Ada","cnt":1e999,"status":"active"}]},"error":null}'
+                    ),
+                    headers={"content-type": "application/json"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "total": 2,
+                        "list": [
+                            {
+                                "id": "net_new99",
+                                "course_number": "CS 202",
+                                "course_name": "Systems [/red] Lab",
+                                "prof": "Prof. Ada",
+                                "cnt": mode["cnt"],
+                                "status": "active",
+                                "auto_join": "no-profs",
+                            },
+                            {
+                                "course_number": "CS 000",
+                                "course_name": "Old Scraped",
+                                "status": "scraped",
+                            },
+                        ],
+                    },
+                    "error": None,
+                },
+            )
+        if method == "network.join":
+            writes.append((method, params))
+            if mode["join_err"]:
+                return httpx.Response(200, json={"result": None, "error": mode["join_err"]})
+            if mode["join_res"] == "IS_REG":
+                enrolled_extra.append(
+                    {
+                        "id": "net_new99",
+                        "course_number": "CS 202",
+                        "name": "Systems Lab",
+                        "term": "Fall 2026",
+                        "status": "active",
+                        "folders": [],
+                        "prof_hash": {},
+                    }
+                )
+            return httpx.Response(200, json={"result": mode["join_res"], "error": None})
+        if method == "network.drop":
+            writes.append((method, params))
+            return httpx.Response(200, json={"result": mode["drop_res"], "error": None})
+        return httpx.Response(200, json={"result": {}, "error": None})
+
+    respx.post("https://piazza.com/logic/api").mock(side_effect=handler)
+
+    # 1. Pre-flight block without --yes makes ZERO total RPC calls
+    for cmd in (["enroll", "net_new99"], ["drop", "cs101"]):
+        calls.clear()
+        r_blk = runner.invoke(app, [*cmd, "--json"])
+        assert r_blk.exit_code == 2
+        assert json.loads(r_blk.output)["error"]["code"] == "confirmation_required"
+        assert calls == []
+
+    # 2. Browse filters out scraped entries by default, includes them with --all
+    r_browse = runner.invoke(app, ["browse", "CS", "--json"])
+    assert r_browse.exit_code == 0, r_browse.output
+    b_data = json.loads(r_browse.output)
+    assert b_data["school"]["email"] == "example.edu"
+    assert [c["id"] for c in b_data["classes"]] == ["net_new99"]
+
+    r_all = runner.invoke(app, ["browse", "CS", "--all", "--json"])
+    assert r_all.exit_code == 0 and len(json.loads(r_all.output)["classes"]) == 2
+
+    # 3. Browse error paths exit cleanly (2=usage, 3=auth, 4=piazza) — never NameError
+    r_empty = runner.invoke(app, ["browse", "   ", "--json"])
+    assert r_empty.exit_code == 2 and json.loads(r_empty.output)["error"]["code"] == "usage"
+
+    r_ambig = runner.invoke(app, ["browse", "CS", "--school", "Ambig", "--json"])
+    assert r_ambig.exit_code == 2 and "Ambiguous school" in r_ambig.output
+
+    r_miss = runner.invoke(app, ["browse", "CS", "--school", "Missing", "--json"])
+    assert r_miss.exit_code == 2 and "No Piazza school found" in r_miss.output
+
+    mode["cnt"] = "not-a-number"
+    r_bad_cnt = runner.invoke(app, ["browse", "CS", "--json"])
+    assert r_bad_cnt.exit_code == 4 and json.loads(r_bad_cnt.output)["error"]["code"] == "piazza"
+    mode["cnt"] = 40
+
+    mode["find_school"] = "auth_err"
+    r_auth = runner.invoke(app, ["browse", "CS", "--json"])
+    assert r_auth.exit_code == 3 and json.loads(r_auth.output)["error"]["code"] == "auth"
+
+    # Fallback when find_school fails or network has whitespace school (no infinite recursion)
+    mode["find_school"] = "fallback_whitespace"
+    r_fb = runner.invoke(app, ["browse", "CS", "--json"])
+    assert r_fb.exit_code == 0, r_fb.output
+    mode["find_school"] = "ok"
+
+    # 4. Browse TTY rendering with Rich-breaking brackets in title, query, and course name
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    r_tty_b = runner.invoke(app, ["browse", "CS", "--term", "Fall [/b] 2026"])
+    assert r_tty_b.exit_code == 0, r_tty_b.output
+    assert "Systems [/red] Lab" in r_tty_b.output
+
+    r_tty_empty = runner.invoke(app, ["browse", "nothing", "--term", "Fall [/b] 2026"])
+    assert r_tty_empty.exit_code == 0, r_tty_empty.output
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: False)
+
+    # 5. URL validation rejects off-origin, http://, credentials, whitespace, and bad paths
+    for bad_url in (
+        "https://evil.example/class/net_new99",
+        "http://piazza.com/class/net_new99",
+        "https://user:pw@piazza.com/class/net_new99",
+        "https://piazza.com/notaclass/net_new99",
+        "piazza.com/class/net_new99",
+        " https://piazza.com/class/net_new99 ",
+    ):
+        r_bad = runner.invoke(app, ["enroll", bad_url, "--yes", "--json"])
+        assert r_bad.exit_code == 2, f"expected 2 for {bad_url}: {r_bad.output}"
+
+    # Overflowing float count (1e999 -> float('inf')) raises PiazzaError (exit 4), not OverflowError (exit 1)
+    mode["cnt"] = "overflow"
+    assert runner.invoke(app, ["browse", "CS", "--json"]).exit_code == 4
+    mode["cnt"] = 40
+
+    # Whitespace-only --code is rejected
+    r_ws_code = runner.invoke(app, ["enroll", "net_new99", "--code", "   ", "--yes", "--json"])
+    assert r_ws_code.exit_code == 2
+
+    # 6. --dry-run redacts access code in BOTH JSON and TTY, and sends zero writes
+    r_dry = runner.invoke(app, ["enroll", "https://piazza.com/class/net_new99", "--code", "secret123", "--dry-run", "--json"])
+    assert r_dry.exit_code == 0, r_dry.output
+    assert "secret123" not in r_dry.output
+    dry_json = json.loads(r_dry.output)
+    assert dry_json["dry_run"] is True and dry_json["request"]["method"] == "network.join"
+    assert writes == []
+
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    r_dry_tty = runner.invoke(app, ["enroll", "net_new99", "--code", "secret123", "--dry-run"])
+    assert r_dry_tty.exit_code == 0 and "secret123" not in r_dry_tty.output
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: False)
+
+    # 7. Access code echoed in a long/truncated or structured API error is scrubbed BEFORE formatting/truncation
+    mode["join_err"] = ("x" * 230) + "secret123456789"
+    r_err_scrub = runner.invoke(app, ["enroll", "net_new99", "--code", "-", "--yes", "--json"], input="secret123456789\n")
+    assert r_err_scrub.exit_code == 4
+    err_msg = json.loads(r_err_scrub.output)["error"]["message"]
+    assert "<redacted>" in err_msg and "secre" not in err_msg
+
+    mode["join_err"] = {"detail": "Bad code sec\\ret\n99"}
+    r_struct_scrub = runner.invoke(app, ["enroll", "net_new99", "--code", "sec\\ret\n99", "--yes", "--json"])
+    assert r_struct_scrub.exit_code == 4
+    struct_msg = json.loads(r_struct_scrub.output)["error"]["message"]
+    assert "<redacted>" in struct_msg and "sec" not in struct_msg and "ret" not in struct_msg
+    mode["join_err"] = None
+
+    # 8. List acknowledgment echoing the access code is scrubbed, and unverified TTY wording is accurate
+    mode["join_res"] = ["secret123"]
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    r_unver_tty = runner.invoke(app, ["enroll", "net_new99", "--code", "secret123", "--yes"])
+    assert r_unver_tty.exit_code == 0, r_unver_tty.output
+    assert "not yet verified" in " ".join(r_unver_tty.output.split())
+    assert "secret123" not in r_unver_tty.output
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: False)
+
+    r_list_scrub = runner.invoke(app, ["enroll", "net_new99", "--code", "secret123", "--yes", "--json"])
+    assert r_list_scrub.exit_code == 0
+    assert "secret123" not in r_list_scrub.output
+    assert json.loads(r_list_scrub.output)["result"] == ["<redacted>"]
+    assert json.loads(r_list_scrub.output)["verified"] is False
+
+    # 9. Null/empty join or drop acknowledgment raises PiazzaError (exit 4)
+    mode["join_res"] = None
+    assert runner.invoke(app, ["enroll", "net_new99", "--yes", "--json"]).exit_code == 4
+    mode["join_res"] = "IS_REG"
+
+    # 9. --yes executes enroll via --code - (stdin) and verifies membership
+    r_enr = runner.invoke(app, ["enroll", "https://piazza.com/class/net_new99", "--code", "-", "--yes", "--json"], input="secret123\n")
+    assert r_enr.exit_code == 0, r_enr.output
+    enr_data = json.loads(r_enr.output)
+    assert enr_data["ok"] is True and enr_data["verified"] is True
+    assert writes[-1][0] == "network.join"
+    assert writes[-1][1]["nids"] == ["net_new99"]
+    assert writes[-1][1]["codes"] == {"net_new99": "secret123"}
+
+    # Already-enrolled class is rejected cleanly
+    assert runner.invoke(app, ["enroll", "net_cs101", "--yes", "--json"]).exit_code == 2
+
+    # 10. Drop rejects partial substring matches, accepts exact URL/alias, and supports TTY cancel (130)
+    assert runner.invoke(app, ["drop", "Intro", "--yes", "--json"]).exit_code == 2
+
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    r_cancel = runner.invoke(app, ["drop", "cs101"], input="n\n")
+    assert r_cancel.exit_code == 130
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: False)
+
+    mode["drop_res"] = None
+    assert runner.invoke(app, ["drop", "cs101", "--yes", "--json"]).exit_code == 4
+    mode["drop_res"] = "OK"
+
+    r_drp = runner.invoke(app, ["drop", "https://piazza.com/class/net_cs101", "--yes", "--json"])
+    assert r_drp.exit_code == 0, r_drp.output
+    assert json.loads(r_drp.output)["ok"] is True
+    assert writes[-1] == ("network.drop", {"nid": "net_cs101"})

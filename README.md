@@ -62,6 +62,7 @@ piazza alias rm algo
 
 ```bash
 piazza classes [--all]                                # list enrolled classes + aliases
+piazza browse "3961" [--term "Fall 2026"] [--school ...]  # search joinable classes at your school
 piazza info cs101                                     # syllabus, office hours, folders, staff
 piazza folders cs101                                  # list folder/tag names
 piazza feed cs101 --limit 20 --folder hw1             # recent or filtered class feed
@@ -90,6 +91,9 @@ piazza reply cs101/42 1 -b "Yes, same complexity." --yes
 piazza edit cs101/42 -s "Updated title" -b "Updated body" --yes
 piazza edit cs101/42 --item <followup_id> -b "Edited followup" --yes
 piazza delete cs101/42 --item <followup_id> --yes
+
+piazza enroll <class_id_or_url> [--code <access_code>] --yes   # self-enroll in a class
+piazza drop cs101 --yes                                        # drop (unenroll from) a class
 ```
 
 ## Output & Exit Codes

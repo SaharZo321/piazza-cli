@@ -1239,6 +1239,166 @@ def cmd_delete(
     _run_write(state, dry_run=dry_run, yes=yes, fn=_do)
 
 
+@app.command("browse")
+def cmd_browse(
+    ctx: typer.Context,
+    query: str = typer.Argument(..., help="Course number, name, or keyword to search for."),
+    term: Optional[str] = typer.Option(None, "--term", "-t", help="Academic term (defaults to your current term)."),
+    school: Optional[str] = typer.Option(None, "--school", "-s", help="School name or email domain (defaults to your school)."),
+    include_scraped: bool = typer.Option(False, "--all", "-a", help="Include inactive/scraped catalog entries without a Piazza ID."),
+    as_json: JsonOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """Search available Piazza classes at your school to find class IDs to enroll in."""
+    state = _state(ctx, as_json=as_json, pretty=pretty)
+
+    def render(d: dict[str, Any]) -> None:
+        school_name = d["school"].get("name") or d["school"].get("email") or "School"
+        cls_list = d["classes"]
+        if not cls_list:
+            console.print(
+                f"[dim]No joinable classes matching {_esc(repr(d['query']))} in {_esc(school_name)} ({_esc(d['term'])}).[/dim]"
+            )
+            return
+        table = _table(f"Classes: {school_name} ({d['term']})")
+        table.add_column("Piazza ID", style="cyan", no_wrap=True)
+        table.add_column("Course")
+        table.add_column("Instructor")
+        table.add_column("Students", justify="right")
+        table.add_column("Status")
+        for c in cls_list:
+            label = f"{c['course_number']} - {c['name']}" if c["course_number"] else c["name"]
+            status_text = "enrolled" if c["enrolled"] else c["status"]
+            table.add_row(
+                _esc(c["id"] or "-"),
+                _esc(label),
+                _esc(c["prof"] or "-"),
+                str(c["students"]),
+                _esc(status_text),
+            )
+        console.print(table)
+
+    _run(
+        state,
+        lambda: courses.browse_classes(query, term=term, school=school, include_scraped=include_scraped),
+        render,
+    )
+
+
+def _read_access_code(code: str | None) -> str | None:
+    if code is None:
+        return None
+    if code == "-":
+        if _stdin_is_tty():
+            entered = typer.prompt("Class access code", hide_input=True, err=True)
+            if not entered.strip():
+                raise ValueError("Access code cannot be empty.")
+            return entered.strip()
+        if sys.stdin is None:
+            raise ValueError("Cannot read access code from stdin (no stdin stream attached).")
+        entered = sys.stdin.read().strip()
+        if not entered:
+            raise ValueError("Access code read from stdin was empty.")
+        return entered
+    if not code.strip():
+        raise ValueError("Access code cannot be empty or whitespace.")
+    return code.strip()
+
+
+@app.command("enroll")
+def cmd_enroll(
+    ctx: typer.Context,
+    target: str = typer.Argument(..., help="Piazza class ID (from `piazza browse`) or class URL."),
+    code: Optional[str] = typer.Option(
+        None,
+        "--code",
+        help="Optional class access code if required (pass '-' to prompt hidden or read from stdin).",
+    ),
+    dry_run: DryRunOpt = False,
+    yes: YesOpt = False,
+    as_json: JsonOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """Self-enroll in a Piazza class as a student."""
+    state = _state(ctx, as_json=as_json, pretty=pretty)
+
+    def _do() -> None:
+        resolved_code = _read_access_code(code)
+        with PiazzaClient.from_config() as client:
+            prepared = courses.prepare_enroll(target, code=resolved_code, client=client)
+            summary = [
+                f"Action: enroll as student in class {prepared['nid']}",
+                f"URL: {prepared['url']}",
+                f"Account email: {prepared['email']}",
+                f"Access code: {'provided' if prepared['has_access_code'] else 'none'}",
+            ]
+            # Redact raw access code in dry-run payload output
+            dry_payload = dict(prepared)
+            if prepared["has_access_code"]:
+                redacted_params = dict(prepared["params"])
+                redacted_params["codes"] = {prepared["nid"]: "<redacted>"}
+                dry_payload["params"] = redacted_params
+            if not _confirm_write(state, summary_lines=summary, dry_run=dry_run, yes=yes, dry_run_payload=dry_payload):
+                return
+            result = courses.execute_enroll(prepared, client=client)
+
+            def render(res: dict[str, Any]) -> None:
+                label = res.get("class_name") or res["class_id"]
+                if res.get("verified"):
+                    console.print(
+                        f"[green]Enrolled[/green] in [cyan]{_esc(res['class_alias'])}[/cyan] ({_esc(label)})"
+                    )
+                else:
+                    console.print(
+                        f"[yellow]Enrollment request acknowledged[/yellow] for "
+                        f"[cyan]{_esc(res['class_alias'])}[/cyan] ({_esc(label)}); "
+                        "membership not yet verified in user.status."
+                    )
+                if res.get("url"):
+                    console.print(f"[dim]{_esc(res['url'])}[/dim]")
+
+            _emit(state, result, render)
+
+    _run_write(state, dry_run=dry_run, yes=yes, fn=_do)
+
+
+@app.command("drop")
+def cmd_drop(
+    ctx: typer.Context,
+    class_ref: str = typer.Argument(..., help="Enrolled class exact alias, course number, Piazza ID, or URL."),
+    dry_run: DryRunOpt = False,
+    yes: YesOpt = False,
+    as_json: JsonOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """Drop (unenroll from) a Piazza class."""
+    state = _state(ctx, as_json=as_json, pretty=pretty)
+
+    def _do() -> None:
+        with PiazzaClient.from_config() as client:
+            prepared = courses.prepare_drop(class_ref, client=client)
+            cls = prepared["class"]
+            name_part = cls.get("name") or cls["id"]
+            course_line = f"{name_part} ({cls['term']})" if cls.get("term") else name_part
+            summary = [
+                f"Action: DROP (unenroll from) {cls['alias']} ({cls['id']})",
+                f"Course: {course_line}",
+            ]
+            if not _confirm_write(state, summary_lines=summary, dry_run=dry_run, yes=yes, dry_run_payload=prepared):
+                return
+            result = courses.execute_drop(prepared, client=client)
+
+            def render(res: dict[str, Any]) -> None:
+                label = res.get("class_name") or res["class_id"]
+                console.print(
+                    f"[green]Dropped[/green] [cyan]{_esc(res['class_alias'])}[/cyan] ({_esc(label)})"
+                )
+
+            _emit(state, result, render)
+
+    _run_write(state, dry_run=dry_run, yes=yes, fn=_do)
+
+
 def main() -> None:
     app()
 
