@@ -323,11 +323,6 @@ def _publish(tmp_name: str, target: Path, *, overwrite: bool) -> bool:
     return True
 
 
-def _fs_text(path: Path) -> str:
-    """Path as printable text (non-UTF-8 bytes in local paths would break JSON output)."""
-    return os.fsdecode(path).encode("utf-8", "replace").decode("utf-8")
-
-
 def _looks_like_html(response: httpx.Response) -> bool:
     ctype = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     return ctype in ("text/html", "application/xhtml+xml")
@@ -335,13 +330,13 @@ def _looks_like_html(response: httpx.Response) -> bool:
 
 def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name: str, overwrite: bool) -> dict[str, Any]:
     target = root / name  # never resolved: an existing symlink is replaced, not followed
-    entry: dict[str, Any] = {"path": _fs_text(target)}
+    entry: dict[str, Any] = {"path": os.fsdecode(target)}
     dir_conflict = {**entry, "status": "failed", "reason": "A directory already exists at this path."}
     if os.path.isdir(target) and not os.path.islink(target):
         return dir_conflict
-    # A zero-byte regular file is a leftover from an interrupted run (no resource is empty): refetch it.
-    leftover = os.path.isfile(target) and not os.path.islink(target) and os.path.getsize(target) == 0
-    if os.path.lexists(target) and not overwrite and not leftover:
+    if os.path.lexists(target) and not overwrite:
+        if os.path.isfile(target) and not os.path.islink(target) and os.path.getsize(target) == 0:
+            return {**entry, "status": "exists", "reason": "existing file is empty; use --overwrite to refetch"}
         return {**entry, "status": "exists"}
     with c.stream_get(resource_download_path(nid, r["id"]), forbidden_is_auth=False) as response:
         # An HTML body is only trusted as the file when it is named .html AND served as a named file.
@@ -362,7 +357,9 @@ def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name
                     os.chmod(tmp_name, 0o666 & ~_current_umask())
                 except OSError:
                     pass  # e.g. FAT/exFAT/SMB mounts that reject chmod
-            published = _publish(tmp_name, target, overwrite=overwrite or leftover)
+            if size == 0:
+                raise PiazzaError("Piazza returned an empty file.")
+            published = _publish(tmp_name, target, overwrite=overwrite)
         finally:
             if os.path.lexists(tmp_name):
                 os.unlink(tmp_name)
@@ -413,7 +410,7 @@ def download_resources(
                     entry.update(status="failed", reason=f"Could not write file: {exc.strerror or exc}")
             results.append(entry)
         counts = {s: sum(1 for x in results if x["status"] == s) for s in ("downloaded", "exists", "skipped", "failed")}
-        return {"class_alias": cls["alias"], "class_id": cls["id"], "out_dir": _fs_text(root), **counts, "results": results}
+        return {"class_alias": cls["alias"], "class_id": cls["id"], "out_dir": os.fsdecode(root), **counts, "results": results}
 
     if client is not None:
         return _go(client)

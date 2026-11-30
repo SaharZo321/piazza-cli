@@ -678,10 +678,7 @@ class PiazzaClient:
             response = sender.send(request, stream=True)
             try:
                 self.last_status_code = response.status_code
-                if same_origin and response.headers.get_list("set-cookie"):
-                    self._sync_rotated_cookies(response, request_path)
-                    if response.status_code < 400:
-                        self._persist_live_auth_cookies()
+                rotates = same_origin and bool(response.headers.get_list("set-cookie"))
                 if 300 <= response.status_code < 400:
                     location = response.headers.get("location")
                     if not location:
@@ -706,6 +703,9 @@ class PiazzaClient:
                         )
                     if same_origin and self._is_piazza_origin(next_url) and (next_parsed.path or "/") == "/":
                         raise PiazzaError("Piazza redirected to its home page (no access to this page or file).")
+                    if rotates:  # only after the hop passed every check
+                        self._sync_rotated_cookies(response, request_path)
+                        self._persist_live_auth_cookies()
                     url = next_url
                     continue
                 if same_origin and (
@@ -719,6 +719,10 @@ class PiazzaClient:
                     where = "Piazza" if same_origin else "The download host"
                     raise PiazzaError(f"{where} returned HTTP {response.status_code}.")
                 yield response
+                # Reached only when the caller accepted the response (no exception at the yield).
+                if rotates:
+                    self._sync_rotated_cookies(response, request_path)
+                    self._persist_live_auth_cookies()
                 return
             finally:
                 response.close()

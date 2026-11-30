@@ -56,6 +56,10 @@ def _clean_term(value: Any) -> str:
     return _TERM_CONTROL_RE.sub("", normalized)
 
 
+def _printable(value: Any) -> str:
+    return str(value).encode("utf-8", "replace").decode("utf-8")
+
+
 def _esc(value: Any) -> str:
     return escape_markup(_clean_term(value))
 
@@ -110,7 +114,14 @@ def _wants_json(state: GlobalState, *, auto_json: bool = True) -> bool:
 def _dump_json(data: Any, *, pretty: bool = False) -> str:
     indent = 2 if pretty else None
     # Escape non-ASCII when stdout isn't UTF-8 (e.g. Windows CP1252 pipes) to avoid UnicodeEncodeError.
-    return json.dumps(data, ensure_ascii=not _stdout_is_utf8(), indent=indent) + "\n"
+    text = json.dumps(data, ensure_ascii=not _stdout_is_utf8(), indent=indent)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Lone surrogates (e.g. non-UTF-8 local paths) are emitted as \\uXXXX escapes, which JSON parsers
+        # round-trip back to the original path string.
+        text = json.dumps(data, ensure_ascii=True, indent=indent)
+    return text + "\n"
 
 
 def _emit(
@@ -853,9 +864,10 @@ def cmd_resources(
     def render_download(data: dict[str, Any]) -> None:
         for r in data["results"]:
             if r["status"] == "downloaded":
-                console.print(f"[green]downloaded[/green] {_esc(r['path'])} [dim]({r['bytes']:,} bytes)[/dim]")
+                console.print(f"[green]downloaded[/green] {_esc(_printable(r['path']))} [dim]({r['bytes']:,} bytes)[/dim]")
             elif r["status"] == "exists":
-                console.print(f"[yellow]exists[/yellow]     {_esc(r['path'])} [dim](use --overwrite)[/dim]")
+                note = r.get("reason") or "use --overwrite"
+                console.print(f"[yellow]exists[/yellow]     {_esc(_printable(r['path']))} [dim]({_esc(note)})[/dim]")
             elif r["status"] == "failed":
                 console.print(f"[red]failed[/red]     {_esc(r['title'])}: {_esc(r['reason'])}")
             else:
@@ -863,7 +875,7 @@ def cmd_resources(
                 console.print(f"[dim]skipped[/dim]    {_esc(r['title'])}: {_esc(r['reason'])}{link}")
         console.print(
             f"\n{data['downloaded']} downloaded, {data['exists']} already present, {data['skipped']} skipped, "
-            f"{data['failed']} failed -> {_esc(data['out_dir'])}"
+            f"{data['failed']} failed -> {_esc(_printable(data['out_dir']))}"
         )
 
     data = _run(state, fetch, render_download)

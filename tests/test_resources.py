@@ -448,11 +448,29 @@ def test_round4_edge_cases(logged_in_config, tmp_path: Path) -> None:
     assert got["results"][0]["status"] == "downloaded"
     assert (out / "syllabus.html").read_text() == "<h1>Syllabus</h1>"
 
-    # A zero-byte leftover from an interrupted run is refetched instead of reported as "exists".
-    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    # An existing empty file is never replaced without --overwrite, but the result says so.
+    hw = respx.get(f"{BASE}/r_hw1")
+    hw.mock(return_value=httpx.Response(200, content=b"hw"))
     (out / "passwd").write_bytes(b"")
     got = resources.download_resources("cs101", out, ids=["r_hw1"])
-    assert got["results"][0]["status"] == "downloaded" and (out / "passwd").read_bytes() == b"hw"
+    assert got["results"][0]["status"] == "exists" and "empty" in got["results"][0]["reason"]
+    assert (out / "passwd").read_bytes() == b""
+
+    # An empty 200 body never replaces a good file, even with --overwrite.
+    (out / "passwd").write_bytes(b"good")
+    hw.mock(return_value=httpx.Response(200, content=b""))
+    got = resources.download_resources("cs101", out, ids=["r_hw1"], overwrite=True)
+    assert got["results"][0]["status"] == "failed" and "empty" in got["results"][0]["reason"]
+    assert (out / "passwd").read_bytes() == b"good"
+    assert sorted(p.name for p in out.iterdir()) == ["passwd", "syllabus.html"]
+
+    # Cookies set on a rejected redirect (to Piazza's home page) are not persisted.
+    respx.get(f"{BASE}/r_lec1").mock(
+        return_value=httpx.Response(302, headers={"Location": "/", "Set-Cookie": "session_id=guest; Path=/"})
+    )
+    got = resources.download_resources("cs101", out, ids=["r_lec1"])
+    assert got["results"][0]["status"] == "failed"
+    assert load_config().cookies.get("session_id") == "rotated-456"
 
 
 @pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="needs a filesystem that allows non-UTF-8 names")
@@ -463,4 +481,7 @@ def test_non_utf8_output_dir_still_prints_json(logged_in_config, tmp_path: Path)
     out = Path(os.fsdecode(os.fsencode(str(tmp_path)) + b"/bad\xff"))
     res = runner.invoke(app, ["resources", "cs101", "-d", "r_hw1", "-o", str(out), "--json"])
     assert res.exit_code == 0, res.output
-    assert json.loads(res.output)["downloaded"] == 1
+    data = json.loads(res.output)
+    assert data["downloaded"] == 1
+    # The reported path round-trips to the real file.
+    assert os.path.exists(os.fsencode(data["results"][0]["path"]))
