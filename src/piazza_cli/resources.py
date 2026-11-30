@@ -168,8 +168,8 @@ def _fetch_listing(
     c: PiazzaClient, ref: str, cfg: Config
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[str, str]]]:
     cls, raw = resolve_class(ref, client=c, cfg=cfg)
-    page = c.get_page(course_page_path(raw))
-    items = summarize_resources(cls["id"], raw, parse_resources_html(page), base_url=c.base_url)
+    parsed = c.get_page(course_page_path(raw), parse_resources_html)
+    items = summarize_resources(cls["id"], raw, parsed, base_url=c.base_url)
     configured = [(str(s["name"]), str(s.get("title") or s["name"])) for s in _sections(raw)]
     return cls, items, configured
 

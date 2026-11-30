@@ -485,3 +485,27 @@ def test_non_utf8_output_dir_still_prints_json(logged_in_config, tmp_path: Path)
     assert data["downloaded"] == 1
     # The reported path round-trips to the real file.
     assert os.path.exists(os.fsencode(data["results"][0]["path"]))
+
+
+@respx.mock
+def test_rejected_responses_never_touch_the_session(logged_in_config, tmp_path: Path) -> None:
+    from piazza_cli.config import load_config
+
+    _mock_listing()
+    # A rejected redirect sets a guest cookie; later requests in the same batch must not send it.
+    respx.get(f"{BASE}/r_hw1").mock(
+        return_value=httpx.Response(302, headers={"Location": "/", "Set-Cookie": "session_id=guest; Path=/"})
+    )
+    lec1 = respx.get(f"{BASE}/r_lec1").mock(return_value=httpx.Response(200, content=b"%PDF"))
+    got = resources.download_resources("cs101", tmp_path / "out", ids=["r_hw1", "r_lec1"])
+    assert [r["status"] for r in got["results"]] == ["failed", "downloaded"]
+    assert lec1.calls.last.request.headers["Cookie"] == "session_id=test-session-123"
+    assert load_config().cookies.get("session_id") == "test-session-123"
+
+    # A sign-in page served with 200 fails to parse, and its cookie is never persisted.
+    respx.get(COURSE_PAGE).mock(
+        return_value=httpx.Response(200, text="<html>Sign in</html>", headers={"Set-Cookie": "session_id=guest"})
+    )
+    with pytest.raises(PiazzaError, match="resources list"):
+        resources.list_resources("cs101")
+    assert load_config().cookies.get("session_id") == "test-session-123"

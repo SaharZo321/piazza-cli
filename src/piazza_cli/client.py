@@ -10,9 +10,9 @@ import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -32,6 +32,9 @@ _SENSITIVE_PARAM_RE = re.compile(
     re.I,
 )
 _USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@", re.I)
+
+
+_T = TypeVar("_T")
 
 
 class PiazzaError(RuntimeError):
@@ -639,8 +642,10 @@ class PiazzaClient:
         except ValueError:
             return False
 
-    def _external_http(self) -> httpx.Client:
-        """A cookie-less client for redirect hops off the Piazza origin (never shares the session jar)."""
+    def _plain_http(self) -> httpx.Client:
+        """Transport for page/file GETs. It never shares the session jar: httpx would otherwise store
+        Set-Cookie from responses we later reject. Session cookies are attached explicitly, and rotated
+        cookies are applied to the session jar only after a response is validated."""
         if self._external_client is None:
             self._external_client = httpx.Client(timeout=self._timeout, follow_redirects=False)
         return self._external_client
@@ -674,8 +679,7 @@ class PiazzaClient:
                 ordered = self._matching_cookies_for(request_path)
                 if ordered:
                     request.headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
-            sender = self._client if same_origin else self._external_http()
-            response = sender.send(request, stream=True)
+            response = self._plain_http().send(request, stream=True)
             try:
                 self.last_status_code = response.status_code
                 rotates = same_origin and bool(response.headers.get_list("set-cookie"))
@@ -728,11 +732,15 @@ class PiazzaClient:
                 response.close()
         raise PiazzaError("Too many redirects from Piazza.")
 
-    def get_page(self, path: str) -> str:
-        """Fetch an HTML page from Piazza (with the session cookies) and return its text."""
+    def get_page(self, path: str, parse: Callable[[str], _T]) -> _T:
+        """Fetch an HTML page from Piazza and return parse(text).
+
+        Parsing happens inside the request context, so cookies set by a page that fails to parse
+        (e.g. a sign-in page served with HTTP 200) are never applied or persisted.
+        """
         with self.stream_get(path, accept="text/html,application/xhtml+xml") as response:
             response.read()
-            return response.text
+            return parse(response.text)
 
     def mark_unread(self, nid: str, post_id: str) -> Any:
         return self.rpc("content.mark_unread", {"cid": post_id}, nid=nid)
