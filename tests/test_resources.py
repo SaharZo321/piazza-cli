@@ -557,11 +557,12 @@ def test_cli_listing_shows_link_urls(logged_in_config, monkeypatch: pytest.Monke
         "count": 1,
         "resources": [
             {"id": "r_link", "section_title": "General", "title": "Course website", "type": "link",
-             "date": "", "url": "https://example.edu/cs101"}
+             "date": "", "url": "https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit"}
         ],
     }
     monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
     monkeypatch.setattr(resources, "list_resources", lambda *a, **k: data)
+    monkeypatch.setattr(cli, "console", cli.Console(width=80, force_terminal=False))
     res = runner.invoke(app, ["resources", "cs101"])
     assert res.exit_code == 0, res.output
-    assert "https://example.edu/cs101" in res.output
+    assert "https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit" in res.output

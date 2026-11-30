@@ -842,11 +842,16 @@ def cmd_resources(
             table.add_column("Type", style="cyan")
             table.add_column("Date", style="dim")
             for r in data["resources"]:
-                title = _esc(r["title"])
-                if r["type"] == "link" and r.get("url"):
-                    title += f"\n[dim]{_esc(r['url'])}[/dim]"
-                table.add_row(_esc(r["id"]), _esc(r["section_title"]), title, _esc(r["type"]), _esc(r["date"] or "-"))
+                table.add_row(
+                    _esc(r["id"]), _esc(r["section_title"]), _esc(r["title"]), _esc(r["type"]), _esc(r["date"] or "-")
+                )
             console.print(table)
+            links = [r for r in data["resources"] if r["type"] == "link" and r.get("url")]
+            if links:
+                console.print("[bold]Links[/bold]")
+                for r in links:
+                    # Full URLs below the table so narrow terminals never truncate them.
+                    console.print(f"  {_esc(r['id'])}  {_esc(r['url'])}", soft_wrap=True, highlight=False)
             console.print(f"[dim]Download with: piazza resources {_esc(data['class_alias'])} --download all[/dim]")
 
         _run(state, lambda: resources.list_resources(class_ref, section=section), render_list)
