@@ -496,7 +496,10 @@ def test_rejected_responses_never_touch_the_session(logged_in_config, tmp_path: 
     respx.get(f"{BASE}/r_hw1").mock(
         return_value=httpx.Response(302, headers={"Location": "/", "Set-Cookie": "session_id=guest; Path=/"})
     )
-    lec1 = respx.get(f"{BASE}/r_lec1").mock(return_value=httpx.Response(200, content=b"%PDF"))
+    # The next file also sets an unrelated cookie, which triggers persistence of the live jar.
+    lec1 = respx.get(f"{BASE}/r_lec1").mock(
+        return_value=httpx.Response(200, content=b"%PDF", headers={"Set-Cookie": "lb=1; Path=/"})
+    )
     got = resources.download_resources("cs101", tmp_path / "out", ids=["r_hw1", "r_lec1"])
     assert [r["status"] for r in got["results"]] == ["failed", "downloaded"]
     assert lec1.calls.last.request.headers["Cookie"] == "session_id=test-session-123"
