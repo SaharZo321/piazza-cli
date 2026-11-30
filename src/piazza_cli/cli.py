@@ -17,7 +17,7 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 from rich.table import Table
 
-from piazza_cli import __version__, auth, courses, posts
+from piazza_cli import __version__, auth, courses, posts, resources
 from piazza_cli.client import PiazzaClient, PiazzaError, sanitize_http_error
 from piazza_cli.config import (
     AuthError,
@@ -54,6 +54,10 @@ _TERM_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 def _clean_term(value: Any) -> str:
     normalized = str(value).replace("\r\n", "\n").replace("\r", "")
     return _TERM_CONTROL_RE.sub("", normalized)
+
+
+def _printable(value: Any) -> str:
+    return str(value).encode("utf-8", "replace").decode("utf-8")
 
 
 def _esc(value: Any) -> str:
@@ -110,7 +114,14 @@ def _wants_json(state: GlobalState, *, auto_json: bool = True) -> bool:
 def _dump_json(data: Any, *, pretty: bool = False) -> str:
     indent = 2 if pretty else None
     # Escape non-ASCII when stdout isn't UTF-8 (e.g. Windows CP1252 pipes) to avoid UnicodeEncodeError.
-    return json.dumps(data, ensure_ascii=not _stdout_is_utf8(), indent=indent) + "\n"
+    text = json.dumps(data, ensure_ascii=not _stdout_is_utf8(), indent=indent)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Lone surrogates (e.g. non-UTF-8 local paths) are emitted as \\uXXXX escapes, which JSON parsers
+        # round-trip back to the original path string.
+        text = json.dumps(data, ensure_ascii=True, indent=indent)
+    return text + "\n"
 
 
 def _emit(
@@ -786,6 +797,96 @@ def cmd_folders(
             console.print(f"  - {_esc(f)}")
 
     _run(state, fetch, render)
+
+
+@app.command("resources")
+def cmd_resources(
+    ctx: typer.Context,
+    class_ref: str = typer.Argument(..., help="Class alias, course number, partial name, or Piazza ID."),
+    section: Optional[str] = typer.Option(
+        None, "--section", "-s", help="Only this resource section (name or title, e.g. 'lecture notes')."
+    ),
+    download: Optional[list[str]] = typer.Option(
+        None,
+        "--download",
+        "-d",
+        help="Download files: 'all' (respects --section) or resource IDs (repeat or comma-separate).",
+    ),
+    out: Optional[Path] = typer.Option(
+        None, "--out", "-o", help="Download directory (default: ./<alias>-resources).", file_okay=False
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Replace files that already exist in --out. Without it, an existing file name is reported as "
+        "'exists' (contents are not compared).",
+    ),
+    as_json: JsonOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """List (or download) course resources: lecture notes, homework files, links, and more."""
+    state = _state(ctx, as_json=as_json, pretty=pretty)
+
+    if download is None:
+        if out is not None or overwrite:
+            _fail(state, "usage", "--out and --overwrite only apply with --download.", 2)
+
+        def render_list(data: dict[str, Any]) -> None:
+            if not data["resources"]:
+                console.print("No resources found for this class.")
+                return
+            table = _table(f"{data['class_alias']} resources ({data['count']})")
+            table.add_column("ID", style="dim", no_wrap=True)
+            table.add_column("Section", style="magenta")
+            table.add_column("Title", style="bold")
+            table.add_column("Type", style="cyan")
+            table.add_column("Date", style="dim")
+            for r in data["resources"]:
+                table.add_row(
+                    _esc(r["id"]), _esc(r["section_title"]), _esc(r["title"]), _esc(r["type"]), _esc(r["date"] or "-")
+                )
+            console.print(table)
+            links = [r for r in data["resources"] if r["type"] == "link" and r.get("url")]
+            if links:
+                console.print("[bold]Links[/bold]")
+                for r in links:
+                    # Full URLs below the table so narrow terminals never truncate them.
+                    console.print(f"  {_esc(r['id'])}  {_esc(r['url'])}", soft_wrap=True, highlight=False)
+            console.print(f"[dim]Download with: piazza resources {_esc(data['class_alias'])} --download all[/dim]")
+
+        _run(state, lambda: resources.list_resources(class_ref, section=section), render_list)
+        return
+
+    tokens = [t.strip() for value in download for t in value.split(",") if t.strip()]
+    if not tokens:
+        _fail(state, "usage", "--download needs 'all' or at least one resource ID.", 2)
+    if "all" in (t.lower() for t in tokens) and len(tokens) > 1:
+        _fail(state, "usage", "Pass either --download all or specific resource IDs, not both.", 2)
+    ids = None if tokens[0].lower() == "all" else tokens
+
+    def fetch() -> dict[str, Any]:
+        return resources.download_resources(class_ref, out, ids=ids, section=section, overwrite=overwrite)
+
+    def render_download(data: dict[str, Any]) -> None:
+        for r in data["results"]:
+            if r["status"] == "downloaded":
+                console.print(f"[green]downloaded[/green] {_esc(_printable(r['path']))} [dim]({r['bytes']:,} bytes)[/dim]")
+            elif r["status"] == "exists":
+                note = r.get("reason") or "use --overwrite"
+                console.print(f"[yellow]exists[/yellow]     {_esc(_printable(r['path']))} [dim]({_esc(note)})[/dim]")
+            elif r["status"] == "failed":
+                console.print(f"[red]failed[/red]     {_esc(r['title'])}: {_esc(r['reason'])}")
+            else:
+                link = f" {_esc(r['url'])}" if r.get("url") else ""
+                console.print(f"[dim]skipped[/dim]    {_esc(r['title'])}: {_esc(r['reason'])}{link}")
+        console.print(
+            f"\n{data['downloaded']} downloaded, {data['exists']} already present, {data['skipped']} skipped, "
+            f"{data['failed']} failed -> {_esc(_printable(data['out_dir']))}"
+        )
+
+    data = _run(state, fetch, render_download)
+    if data and data.get("failed"):
+        raise typer.Exit(code=4)
 
 
 @app.command("feed")

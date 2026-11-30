@@ -10,8 +10,10 @@ import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
-from typing import Any
-from urllib.parse import urlparse
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, TypeVar
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -21,6 +23,7 @@ from piazza_cli.config import (
     DEFAULT_BASE_URL,
     load_config,
     persist_rotated_cookies,
+    url_origin,
 )
 
 _BASE36_DIGITS = string.digits + string.ascii_lowercase
@@ -29,6 +32,9 @@ _SENSITIVE_PARAM_RE = re.compile(
     re.I,
 )
 _USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@", re.I)
+
+
+_T = TypeVar("_T")
 
 
 class PiazzaError(RuntimeError):
@@ -134,6 +140,7 @@ class PiazzaClient:
         self._host = (urlparse(self.base_url).hostname or "piazza.com").lower()
         self._cookie_seq: dict[tuple[str | None, str | None, str], int] = {}
         self._seq_counter = 0
+        self._external_client: httpx.Client | None = None
         jar = httpx.Cookies()
         self._client = httpx.Client(
             timeout=timeout,
@@ -202,6 +209,8 @@ class PiazzaClient:
 
     def close(self) -> None:
         self._client.close()
+        if self._external_client is not None:
+            self._external_client.close()
 
     def __enter__(self) -> PiazzaClient:
         return self
@@ -529,31 +538,34 @@ class PiazzaClient:
             raise PiazzaError(f"Unexpected Piazza response shape for {method} (missing 'result').")
 
         if response.status_code == 200:
-            # Refresh live auth cookies from the jar (pruning any cookies that expired between calls).
-            current_auth: dict[str, str] = {}
-            for name in ("session_id", "piazza_session"):
-                live_val = self._best_cookie_value(name, "/logic/api")
-                if live_val is not None:
-                    self.cookies[name] = live_val
-                    current_auth[name] = live_val
-                else:
-                    self.cookies.pop(name, None)
-
-            current_records = self.export_auth_cookie_records()
-            if self._persist_cookies and (
-                current_auth != self._persisted_auth_cookies or current_records != self._persisted_cookie_records
-            ):
-                if persist_rotated_cookies(
-                    self.cookies,
-                    expected_origin=self.base_url,
-                    expected_previous_auth_cookies=self._persisted_auth_cookies,
-                    expected_previous_cookie_records=self._persisted_cookie_records,
-                    cookie_records=current_records,
-                ):
-                    self._persisted_auth_cookies = current_auth
-                    self._persisted_cookie_records = current_records
+            self._persist_live_auth_cookies()
 
         return body.get("result")
+
+    def _persist_live_auth_cookies(self) -> None:
+        """Refresh live auth cookies from the jar and persist them if Piazza rotated them."""
+        current_auth: dict[str, str] = {}
+        for name in ("session_id", "piazza_session"):
+            live_val = self._best_cookie_value(name, "/logic/api")
+            if live_val is not None:
+                self.cookies[name] = live_val
+                current_auth[name] = live_val
+            else:
+                self.cookies.pop(name, None)
+
+        current_records = self.export_auth_cookie_records()
+        if self._persist_cookies and (
+            current_auth != self._persisted_auth_cookies or current_records != self._persisted_cookie_records
+        ):
+            if persist_rotated_cookies(
+                self.cookies,
+                expected_origin=self.base_url,
+                expected_previous_auth_cookies=self._persisted_auth_cookies,
+                expected_previous_cookie_records=self._persisted_cookie_records,
+                cookie_records=current_records,
+            ):
+                self._persisted_auth_cookies = current_auth
+                self._persisted_cookie_records = current_records
 
     # --- High-level RPC wrappers -------------------------------------------------------
 
@@ -618,6 +630,162 @@ class PiazzaClient:
         if not isinstance(result, dict):
             raise PiazzaError(f"Post {cid} was not found or returned an unexpected payload.")
         return result
+
+    # --- Plain HTTP (non-RPC) pages and files ------------------------------------------
+
+    _MAX_REDIRECTS = 5
+    _LOGIN_PATH_RE = re.compile(r"(?:login|signup|sign_in|sign_up)", re.I)
+
+    def _is_piazza_origin(self, url: str) -> bool:
+        try:
+            return url_origin(url) == url_origin(self.base_url)
+        except ValueError:
+            return False
+
+    def _plain_http(self) -> httpx.Client:
+        """Transport for page/file GETs. It never shares the session jar: httpx would otherwise store
+        Set-Cookie from responses we later reject. Session cookies are attached explicitly, and rotated
+        cookies are applied to the session jar only after a response is validated."""
+        if self._external_client is None:
+            self._external_client = httpx.Client(timeout=self._timeout, follow_redirects=False)
+        return self._external_client
+
+    @contextmanager
+    def stream_get(
+        self,
+        path_or_url: str,
+        *,
+        accept: str = "*/*",
+        forbidden_is_auth: bool = True,
+    ) -> Iterator[httpx.Response]:
+        """Stream a GET, following redirects manually.
+
+        Session cookies are only ever sent to (and accepted from) the exact Piazza origin; other hops
+        go through a separate cookie-less client. Only a complete 200 response is yielded.
+        """
+        url = urljoin(self.base_url + "/", path_or_url)
+        # Cookies rotated by intermediate redirect hops are applied to the jar so later hops send them,
+        # but committed (persisted) only when the caller accepts the final response; otherwise rolled back.
+        snapshot: tuple[list[Any], dict[Any, int], int, dict[str, str]] | None = None
+        try:
+            with self._stream_get_chain(url, accept, forbidden_is_auth) as (response, staged):
+                snapshot = staged
+                yield response
+        except BaseException:
+            if snapshot is not None:
+                self._restore_cookie_state(snapshot)
+            raise
+        if snapshot is not None:
+            self._persist_live_auth_cookies()
+
+    def _snapshot_cookie_state(self) -> tuple[list[Any], dict[Any, int], int, dict[str, str]]:
+        return list(self._client.cookies.jar), dict(self._cookie_seq), self._seq_counter, dict(self.cookies)
+
+    def _restore_cookie_state(self, snap: tuple[list[Any], dict[Any, int], int, dict[str, str]]) -> None:
+        jar = self._client.cookies.jar
+        jar.clear()
+        for cookie in snap[0]:
+            jar.set_cookie(cookie)
+        self._cookie_seq, self._seq_counter, self.cookies = dict(snap[1]), snap[2], dict(snap[3])
+
+    @contextmanager
+    def _stream_get_chain(
+        self, url: str, accept: str, forbidden_is_auth: bool
+    ) -> Iterator[tuple[httpx.Response, tuple[list[Any], dict[Any, int], int, dict[str, str]] | None]]:
+        """Follow the redirect chain. Yields (final response, cookie snapshot taken before the first
+        rotation, or None if nothing rotated). On any failure the jar is restored before raising."""
+        snapshot: tuple[list[Any], dict[Any, int], int, dict[str, str]] | None = None
+        # Once a redirect chain leaves the Piazza origin, never attach session cookies again.
+        same_origin = True
+        for _ in range(self._MAX_REDIRECTS + 1):
+            same_origin = same_origin and self._is_piazza_origin(url)
+            headers = {"Accept": accept, "User-Agent": "Mozilla/5.0 (compatible; piazza-cli)"}
+            try:
+                request = httpx.Request("GET", url, headers=headers)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise PiazzaError("Piazza returned an invalid download URL.") from exc
+            # Match cookies against the normalized path httpx will actually send.
+            request_path = request.url.raw_path.decode("ascii").split("?", 1)[0] or "/"
+            if same_origin:
+                ordered = self._matching_cookies_for(request_path)
+                if ordered:
+                    request.headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
+            plain = self._plain_http()
+            try:
+                response = plain.send(request, stream=True)
+            except BaseException:
+                if snapshot is not None:
+                    self._restore_cookie_state(snapshot)
+                raise
+            plain.cookies.clear()  # never used for sending; keep it empty
+            try:
+                self.last_status_code = response.status_code
+                rotates = same_origin and bool(response.headers.get_list("set-cookie"))
+                if 300 <= response.status_code < 400:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise PiazzaError(f"Piazza returned HTTP {response.status_code} without a redirect target.")
+                    try:
+                        next_url = urljoin(url, location)
+                        next_parsed = urlparse(next_url)
+                    except ValueError as exc:
+                        raise PiazzaError("Piazza redirected to an invalid URL.") from exc
+                    if next_parsed.scheme not in ("http", "https"):
+                        raise PiazzaError("Piazza redirected to an unsupported URL scheme.")
+                    if urlparse(url).scheme == "https" and next_parsed.scheme != "https":
+                        raise PiazzaError("Refusing to follow a redirect from HTTPS to plain HTTP.")
+                    if (
+                        same_origin
+                        and self._is_piazza_origin(next_url)
+                        and self._LOGIN_PATH_RE.search(next_parsed.path or "")
+                    ):
+                        raise AuthError(
+                            "Piazza redirected to its sign-in page; your session may have expired. "
+                            "Run `piazza auth login` to sign in again."
+                        )
+                    if same_origin and self._is_piazza_origin(next_url) and (next_parsed.path or "/") == "/":
+                        raise PiazzaError("Piazza redirected to its home page (no access to this page or file).")
+                    if rotates:  # only after the hop passed every check; committed at the end
+                        if snapshot is None:
+                            snapshot = self._snapshot_cookie_state()
+                        self._sync_rotated_cookies(response, request_path)
+                    url = next_url
+                    continue
+                if same_origin and (
+                    response.status_code == 401 or (response.status_code == 403 and forbidden_is_auth)
+                ):
+                    raise AuthError(
+                        f"Piazza rejected the session (HTTP {response.status_code}). "
+                        "Run `piazza auth login` to sign in again."
+                    )
+                if response.status_code != 200:
+                    where = "Piazza" if same_origin else "The download host"
+                    raise PiazzaError(f"{where} returned HTTP {response.status_code}.")
+                if rotates:
+                    if snapshot is None:
+                        snapshot = self._snapshot_cookie_state()
+                    self._sync_rotated_cookies(response, request_path)
+                yield response, snapshot
+                return
+            except BaseException:
+                if snapshot is not None:
+                    self._restore_cookie_state(snapshot)
+                raise
+            finally:
+                response.close()
+        if snapshot is not None:
+            self._restore_cookie_state(snapshot)
+        raise PiazzaError("Too many redirects from Piazza.")
+
+    def get_page(self, path: str, parse: Callable[[str], _T]) -> _T:
+        """Fetch an HTML page from Piazza and return parse(text).
+
+        Parsing happens inside the request context, so cookies set by a page that fails to parse
+        (e.g. a sign-in page served with HTTP 200) are never applied or persisted.
+        """
+        with self.stream_get(path, accept="text/html,application/xhtml+xml") as response:
+            response.read()
+            return parse(response.text)
 
     def mark_unread(self, nid: str, post_id: str) -> Any:
         return self.rpc("content.mark_unread", {"cid": post_id}, nid=nid)
