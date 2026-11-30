@@ -666,7 +666,7 @@ class PiazzaClient:
             except (ValueError, httpx.InvalidURL) as exc:
                 raise PiazzaError("Piazza returned an invalid download URL.") from exc
             # Match cookies against the normalized path httpx will actually send.
-            request_path = request.url.path or "/"
+            request_path = request.url.raw_path.decode("ascii").split("?", 1)[0] or "/"
             if same_origin:
                 ordered = self._matching_cookies_for(request_path)
                 if ordered:
@@ -690,7 +690,11 @@ class PiazzaClient:
                         raise PiazzaError("Piazza redirected to an unsupported URL scheme.")
                     if urlparse(url).scheme == "https" and next_parsed.scheme != "https":
                         raise PiazzaError("Refusing to follow a redirect from HTTPS to plain HTTP.")
-                    if self._is_piazza_origin(next_url) and self._LOGIN_PATH_RE.search(next_parsed.path or ""):
+                    if (
+                        same_origin
+                        and self._is_piazza_origin(next_url)
+                        and self._LOGIN_PATH_RE.search(next_parsed.path or "")
+                    ):
                         raise AuthError(
                             "Piazza redirected to its sign-in page; your session may have expired. "
                             "Run `piazza auth login` to sign in again."

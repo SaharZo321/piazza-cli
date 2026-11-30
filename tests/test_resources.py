@@ -266,7 +266,7 @@ def test_download_failures_are_per_item_and_leave_no_partial_files(logged_in_con
     respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
     (out / "passwd").mkdir()
     data = resources.download_resources("cs101", out, ids=["r_hw1"], overwrite=True)
-    assert data["results"][0]["status"] == "failed" and "Could not write" in data["results"][0]["reason"]
+    assert data["results"][0]["status"] == "failed" and "directory" in data["results"][0]["reason"]
     assert sorted(p.name for p in out.iterdir()) == ["passwd"]
 
 
@@ -357,3 +357,54 @@ def test_summarize_tolerates_malformed_sections_and_links() -> None:
     ]
     out = resources.summarize_resources("nid", raw, items, base_url="https://piazza.com")
     assert [(r["id"], r["url"], r["section_title"]) for r in out] == [("a", "", "S"), ("b", "", "S")]
+
+
+@respx.mock
+def test_round3_edge_cases(logged_in_config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from piazza_cli.client import PiazzaClient
+
+    # Lone surrogate in metadata must not break JSON output.
+    bad = copy.deepcopy(RAW_RESOURCES)
+    bad[0]["subject"] = "bad\ud800.pdf"
+    respx.post("https://piazza.com/logic/api").mock(side_effect=_mock_rpc(_status()))
+    respx.get(COURSE_PAGE).mock(
+        return_value=httpx.Response(200, text=_page(bad))
+    )
+    assert "\\ud800" in _page(bad)  # JSON escape for the lone surrogate
+    res = runner.invoke(app, ["resources", "cs101", "--json"])
+    assert res.exit_code == 0, res.output
+    json.loads(res.output)
+
+    # A configured section with no items yet is a valid, empty filter.
+    data = resources.list_resources("cs101", section="General Resources")
+    assert [r["id"] for r in data["resources"]] == ["r_link", "r_js"]
+    status = _status()
+    status["networks"][0]["config"]["resource_sections"].append({"name": "empty", "title": "Solutions"})
+    respx.post("https://piazza.com/logic/api").mock(side_effect=_mock_rpc(status))
+    assert resources.list_resources("cs101", section="solutions")["count"] == 0
+
+    # A directory at the target path is a failure, not "exists".
+    out = tmp_path / "out"
+    (out / "passwd").mkdir(parents=True)
+    got = resources.download_resources("cs101", out, ids=["r_hw1"])
+    assert got["results"][0]["status"] == "failed" and got["failed"] == 1
+
+    # Any other local write error (locked file, read-only dir, disk full) is a per-file failure.
+    respx.get(f"{BASE}/r_lec1").mock(return_value=httpx.Response(200, content=b"%PDF"))
+
+    def _locked(*_a: Any, **_k: Any) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(resources.os, "replace", _locked)
+    got = resources.download_resources("cs101", out, ids=["r_lec1"], overwrite=True)
+    assert got["results"][0]["status"] == "failed" and "Could not write" in got["results"][0]["reason"]
+    assert sorted(p.name for p in out.iterdir()) == ["passwd"]
+    monkeypatch.undo()
+
+    # Cookie path matching uses the percent-encoded path actually sent.
+    route = respx.get("https://piazza.com/course%201/x").mock(return_value=httpx.Response(200, content=b"x"))
+    with PiazzaClient.from_config() as c:
+        c._set_jar_cookie("scoped", "v", None, "/course%201", None)
+        with c.stream_get("/course%201/x") as r:
+            r.read()
+    assert "scoped=v" in route.calls.last.request.headers["Cookie"]

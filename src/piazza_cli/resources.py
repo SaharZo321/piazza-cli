@@ -76,6 +76,13 @@ def _http_url(value: Any) -> str:
     return text if ok else ""
 
 
+def _clean_strings(record: dict[str, Any]) -> dict[str, Any]:
+    """Replace lone surrogates so JSON output can always be encoded."""
+    return {
+        k: v.encode("utf-8", "replace").decode("utf-8") if isinstance(v, str) else v for k, v in record.items()
+    }
+
+
 def resource_download_path(nid: str, resource_id: str) -> str:
     return f"/class_profile/get_resource/{quote(nid, safe='')}/{quote(resource_id, safe='')}"
 
@@ -115,7 +122,7 @@ def summarize_resources(
         else:
             url, text = "", html_to_text(content) if isinstance(content, str) else ""
         out.append(
-            {
+            _clean_strings({
                 "id": rid,
                 "title": html_to_text(r.get("subject")) if isinstance(r.get("subject"), str) else rid,
                 "type": rtype or "unknown",
@@ -127,7 +134,7 @@ def summarize_resources(
                 "filename": str(content) if rtype == "file" and isinstance(content, str) else "",
                 "url": url,
                 "text": text,
-            }
+            })
         )
     out.sort(
         key=lambda x: (
@@ -139,26 +146,32 @@ def summarize_resources(
     return out
 
 
-def _filter_section(resources: list[dict[str, Any]], section: str | None) -> list[dict[str, Any]]:
+def _filter_section(
+    resources: list[dict[str, Any]], section: str | None, configured: list[tuple[str, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Filter by section name/title. Configured sections match even when they have no items yet."""
     if section is None:
         return resources
     needle = section.strip().lower()
     if not needle:
         raise ValueError("--section cannot be empty.")
-    exact = [r for r in resources if needle in (r["section"].lower(), r["section_title"].lower())]
-    if exact:
-        return exact
-    partial = [r for r in resources if needle in r["section_title"].lower() or needle in r["section"].lower()]
-    if not partial:
-        names = sorted({r["section_title"] for r in resources})
-        raise ValueError(f"No resource section matches {section!r}. Sections: {', '.join(names) or '(none)'}.")
-    return partial
+    known = {(r["section"], r["section_title"]) for r in resources} | set(configured or [])
+    exact = {name for name, title in known if needle in (name.lower(), title.lower())}
+    matched = exact or {name for name, title in known if needle in name.lower() or needle in title.lower()}
+    if not matched:
+        titles = sorted({title for _, title in known})
+        raise ValueError(f"No resource section matches {section!r}. Sections: {', '.join(titles) or '(none)'}.")
+    return [r for r in resources if r["section"] in matched]
 
 
-def _fetch_listing(c: PiazzaClient, ref: str, cfg: Config) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _fetch_listing(
+    c: PiazzaClient, ref: str, cfg: Config
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[str, str]]]:
     cls, raw = resolve_class(ref, client=c, cfg=cfg)
     page = c.get_page(course_page_path(raw))
-    return cls, summarize_resources(cls["id"], raw, parse_resources_html(page), base_url=c.base_url)
+    items = summarize_resources(cls["id"], raw, parse_resources_html(page), base_url=c.base_url)
+    configured = [(str(s["name"]), str(s.get("title") or s["name"])) for s in _sections(raw)]
+    return cls, items, configured
 
 
 def list_resources(
@@ -172,8 +185,8 @@ def list_resources(
     cfg = cfg or load_config()
 
     def _go(c: PiazzaClient) -> dict[str, Any]:
-        cls, items = _fetch_listing(c, ref, cfg)
-        items = _filter_section(items, section)
+        cls, items, configured = _fetch_listing(c, ref, cfg)
+        items = _filter_section(items, section, configured)
         return {"class_alias": cls["alias"], "class_id": cls["id"], "count": len(items), "resources": items}
 
     if client is not None:
@@ -318,6 +331,9 @@ def _looks_like_html(response: httpx.Response) -> bool:
 def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name: str, overwrite: bool) -> dict[str, Any]:
     target = root / name  # never resolved: an existing symlink is replaced, not followed
     entry: dict[str, Any] = {"path": str(target)}
+    dir_conflict = {**entry, "status": "failed", "reason": "A directory already exists at this path."}
+    if os.path.isdir(target) and not os.path.islink(target):
+        return dir_conflict
     if os.path.lexists(target) and not overwrite:
         return {**entry, "status": "exists"}
     with c.stream_get(resource_download_path(nid, r["id"]), forbidden_is_auth=False) as response:
@@ -342,6 +358,8 @@ def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name
             if os.path.lexists(tmp_name):
                 os.unlink(tmp_name)
     if not published:
+        if os.path.isdir(target) and not os.path.islink(target):
+            return dir_conflict
         return {**entry, "status": "exists"}
     return {**entry, "status": "downloaded", "bytes": size}
 
@@ -364,9 +382,9 @@ def download_resources(
     cfg = cfg or load_config()
 
     def _go(c: PiazzaClient) -> dict[str, Any]:
-        cls, all_items = _fetch_listing(c, ref, cfg)
+        cls, all_items, configured = _fetch_listing(c, ref, cfg)
         names = assign_filenames(all_items)
-        chosen = _select(_filter_section(all_items, section), ids, {r["id"] for r in all_items}, section)
+        chosen = _select(_filter_section(all_items, section, configured), ids, {r["id"] for r in all_items}, section)
         target_dir = out_dir if out_dir is not None else Path.cwd() / f"{safe_filename(cls['alias'], cls['id'])}-resources"
         target_dir.mkdir(parents=True, exist_ok=True)
         root = target_dir.resolve()

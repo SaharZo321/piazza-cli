@@ -78,6 +78,8 @@ piazza post cs101/42 [--keep-unread]                  # full thread view
 piazza post https://piazza.com/class/<nid>/post/42    # URL targets work too (?cid=42 also supported)
 ```
 
+Downloads never overwrite by default: a file whose name already exists in `--out` is reported as `exists` (its contents are not compared), so re-running only fetches new files. Resources that share a name get an ID suffix, e.g. `hw1 (<id>).pdf`. Use `--overwrite` to refresh files.
+
 ## Write Commands (Safe by Default)
 
 Every write command supports `--dry-run` to preview the exact payload without sending a mutation. In an interactive terminal (TTY), writes prompt for confirmation; in non-interactive/agent mode, `--yes` is required (checked before any network call).

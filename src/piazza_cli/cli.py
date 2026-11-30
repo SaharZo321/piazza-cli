@@ -804,7 +804,12 @@ def cmd_resources(
     out: Optional[Path] = typer.Option(
         None, "--out", "-o", help="Download directory (default: ./<alias>-resources).", file_okay=False
     ),
-    overwrite: bool = typer.Option(False, "--overwrite", help="Replace files that already exist in --out."),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Replace files that already exist in --out. Without it, an existing file name is reported as "
+        "'exists' (contents are not compared).",
+    ),
     as_json: JsonOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
