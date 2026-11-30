@@ -664,6 +664,37 @@ class PiazzaClient:
         go through a separate cookie-less client. Only a complete 200 response is yielded.
         """
         url = urljoin(self.base_url + "/", path_or_url)
+        # Cookies rotated by intermediate redirect hops are applied to the jar so later hops send them,
+        # but committed (persisted) only when the caller accepts the final response; otherwise rolled back.
+        snapshot: tuple[list[Any], dict[Any, int], int, dict[str, str]] | None = None
+        try:
+            with self._stream_get_chain(url, accept, forbidden_is_auth) as (response, staged):
+                snapshot = staged
+                yield response
+        except BaseException:
+            if snapshot is not None:
+                self._restore_cookie_state(snapshot)
+            raise
+        if snapshot is not None:
+            self._persist_live_auth_cookies()
+
+    def _snapshot_cookie_state(self) -> tuple[list[Any], dict[Any, int], int, dict[str, str]]:
+        return list(self._client.cookies.jar), dict(self._cookie_seq), self._seq_counter, dict(self.cookies)
+
+    def _restore_cookie_state(self, snap: tuple[list[Any], dict[Any, int], int, dict[str, str]]) -> None:
+        jar = self._client.cookies.jar
+        jar.clear()
+        for cookie in snap[0]:
+            jar.set_cookie(cookie)
+        self._cookie_seq, self._seq_counter, self.cookies = dict(snap[1]), snap[2], dict(snap[3])
+
+    @contextmanager
+    def _stream_get_chain(
+        self, url: str, accept: str, forbidden_is_auth: bool
+    ) -> Iterator[tuple[httpx.Response, tuple[list[Any], dict[Any, int], int, dict[str, str]] | None]]:
+        """Follow the redirect chain. Yields (final response, cookie snapshot taken before the first
+        rotation, or None if nothing rotated). On any failure the jar is restored before raising."""
+        snapshot: tuple[list[Any], dict[Any, int], int, dict[str, str]] | None = None
         # Once a redirect chain leaves the Piazza origin, never attach session cookies again.
         same_origin = True
         for _ in range(self._MAX_REDIRECTS + 1):
@@ -679,7 +710,14 @@ class PiazzaClient:
                 ordered = self._matching_cookies_for(request_path)
                 if ordered:
                     request.headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
-            response = self._plain_http().send(request, stream=True)
+            plain = self._plain_http()
+            try:
+                response = plain.send(request, stream=True)
+            except BaseException:
+                if snapshot is not None:
+                    self._restore_cookie_state(snapshot)
+                raise
+            plain.cookies.clear()  # never used for sending; keep it empty
             try:
                 self.last_status_code = response.status_code
                 rotates = same_origin and bool(response.headers.get_list("set-cookie"))
@@ -707,9 +745,10 @@ class PiazzaClient:
                         )
                     if same_origin and self._is_piazza_origin(next_url) and (next_parsed.path or "/") == "/":
                         raise PiazzaError("Piazza redirected to its home page (no access to this page or file).")
-                    if rotates:  # only after the hop passed every check
+                    if rotates:  # only after the hop passed every check; committed at the end
+                        if snapshot is None:
+                            snapshot = self._snapshot_cookie_state()
                         self._sync_rotated_cookies(response, request_path)
-                        self._persist_live_auth_cookies()
                     url = next_url
                     continue
                 if same_origin and (
@@ -722,14 +761,20 @@ class PiazzaClient:
                 if response.status_code != 200:
                     where = "Piazza" if same_origin else "The download host"
                     raise PiazzaError(f"{where} returned HTTP {response.status_code}.")
-                yield response
-                # Reached only when the caller accepted the response (no exception at the yield).
                 if rotates:
+                    if snapshot is None:
+                        snapshot = self._snapshot_cookie_state()
                     self._sync_rotated_cookies(response, request_path)
-                    self._persist_live_auth_cookies()
+                yield response, snapshot
                 return
+            except BaseException:
+                if snapshot is not None:
+                    self._restore_cookie_state(snapshot)
+                raise
             finally:
                 response.close()
+        if snapshot is not None:
+            self._restore_cookie_state(snapshot)
         raise PiazzaError("Too many redirects from Piazza.")
 
     def get_page(self, path: str, parse: Callable[[str], _T]) -> _T:

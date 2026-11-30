@@ -512,3 +512,56 @@ def test_rejected_responses_never_touch_the_session(logged_in_config, tmp_path: 
     with pytest.raises(PiazzaError, match="resources list"):
         resources.list_resources("cs101")
     assert load_config().cookies.get("session_id") == "test-session-123"
+
+
+@respx.mock
+def test_redirect_chain_cookies_commit_only_on_success(logged_in_config) -> None:
+    from piazza_cli.client import PiazzaClient
+    from piazza_cli.config import AuthError, load_config
+
+    # Hop 1 rotates the session, hop 2 lands on a sign-in page: the rotation must be rolled back.
+    respx.get("https://piazza.com/f1").mock(
+        return_value=httpx.Response(302, headers={"Location": "/f1b", "Set-Cookie": "session_id=guest; Path=/"})
+    )
+    f1b = respx.get("https://piazza.com/f1b").mock(
+        return_value=httpx.Response(302, headers={"Location": "/account/login"})
+    )
+    after = respx.get("https://piazza.com/after").mock(return_value=httpx.Response(200, content=b"ok"))
+    # A chain whose rotation is accepted is applied and persisted.
+    respx.get("https://piazza.com/f2").mock(
+        return_value=httpx.Response(302, headers={"Location": "/f2b", "Set-Cookie": "session_id=new-789; Path=/"})
+    )
+    f2b = respx.get("https://piazza.com/f2b").mock(return_value=httpx.Response(200, content=b"ok"))
+
+    with PiazzaClient.from_config() as c:
+        with pytest.raises(AuthError), c.stream_get("/f1"):
+            pass
+        assert f1b.calls.last.request.headers["Cookie"] == "session_id=guest"  # used within the chain
+        with c.stream_get("/after") as r:
+            r.read()
+        assert after.calls.last.request.headers["Cookie"] == "session_id=test-session-123"
+        assert load_config().cookies.get("session_id") == "test-session-123"
+
+        with c.stream_get("/f2") as r:
+            r.read()
+        assert f2b.calls.last.request.headers["Cookie"] == "session_id=new-789"
+    assert load_config().cookies.get("session_id") == "new-789"
+
+
+def test_cli_listing_shows_link_urls(logged_in_config, monkeypatch: pytest.MonkeyPatch) -> None:
+    from piazza_cli import cli
+
+    data = {
+        "class_alias": "cs101",
+        "class_id": "net_cs101",
+        "count": 1,
+        "resources": [
+            {"id": "r_link", "section_title": "General", "title": "Course website", "type": "link",
+             "date": "", "url": "https://example.edu/cs101"}
+        ],
+    }
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(resources, "list_resources", lambda *a, **k: data)
+    res = runner.invoke(app, ["resources", "cs101"])
+    assert res.exit_code == 0, res.output
+    assert "https://example.edu/cs101" in res.output

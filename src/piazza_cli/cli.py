@@ -842,9 +842,10 @@ def cmd_resources(
             table.add_column("Type", style="cyan")
             table.add_column("Date", style="dim")
             for r in data["resources"]:
-                table.add_row(
-                    _esc(r["id"]), _esc(r["section_title"]), _esc(r["title"]), _esc(r["type"]), _esc(r["date"] or "-")
-                )
+                title = _esc(r["title"])
+                if r["type"] == "link" and r.get("url"):
+                    title += f"\n[dim]{_esc(r['url'])}[/dim]"
+                table.add_row(_esc(r["id"]), _esc(r["section_title"]), title, _esc(r["type"]), _esc(r["date"] or "-"))
             console.print(table)
             console.print(f"[dim]Download with: piazza resources {_esc(data['class_alias'])} --download all[/dim]")
 
