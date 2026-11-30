@@ -272,16 +272,13 @@ def get_class_info(
 
         names = _staff_names(raw, staff)
         office_hours = _office_hours_entries(raw.get("office_hours"), names)
-        general_raw = raw.get("general_information")
-        if general_raw in (None, "", [], {}):
-            general_raw = raw.get("general_info")
         return {
             **cls,
             "description": _rich_text(raw.get("course_description")),
             "syllabus": _rich_text(raw.get("syllabus")),
             "office_hours": _office_hours_text(raw.get("office_hours"), office_hours),
             "office_hours_entries": office_hours,
-            "general_info": _rich_text(general_raw),
+            "general_info": _rich_text(raw.get("general_information")) or _rich_text(raw.get("general_info")),
             "start_date": raw.get("start_date"),
             "end_date": raw.get("end_date"),
             "staff": staff,

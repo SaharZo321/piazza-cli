@@ -27,7 +27,7 @@ RAW_RESOURCES: list[dict[str, Any]] = [
         "id": "r_lec2",
         "config": {"resource_type": "file", "section": "lecture_notes", "date": ""},
         "created": "2026-10-02T00:00:00Z",
-        "content": "Lecture 2.pdf",
+        "content": "Lecture 1.pdf",  # staff re-uploaded with a duplicate file name
     },
     {
         "subject": "Lecture 1.pdf",
@@ -102,13 +102,31 @@ def test_parse_resources_html_and_errors() -> None:
 
 
 def test_safe_filename() -> None:
-    assert resources.safe_filename("../../etc/passwd", "rid") == "passwd"
-    assert resources.safe_filename('a<b>:"c|?*.pdf', "rid") == "a_b___c___.pdf"
-    assert resources.safe_filename("...", "rid") == "rid"
-    assert resources.safe_filename("CON.txt", "rid") == "_CON.txt"
-    assert resources.safe_filename("C:\\Users\\x\\notes.pdf", "rid") == "notes.pdf"
-    long = resources.safe_filename("a" * 400 + ".pdf", "rid")
-    assert long.endswith(".pdf") and len(long) <= 150
+    sf = resources.safe_filename
+    assert sf("../../etc/passwd", "rid") == "passwd"
+    assert sf('a<b>:"c|?*.pdf', "rid") == "a_b___c___.pdf"
+    assert sf("...", "rid") == "rid"
+    assert sf(". .. .", "rid") == "rid"
+    assert sf("foo . . ", "rid") == "foo"
+    assert sf("CON.txt", "rid") == "_CON.txt"
+    assert sf("CON .txt", "rid") == "_CON.txt"
+    assert sf("C:\\Users\\x\\notes.pdf", "rid") == "notes.pdf"
+    for name in ("a" * 400 + ".pdf", "\u05d0" * 300 + ".pdf", "1. " + "a" * 300):
+        out = sf(name, "rid")
+        assert len(out.encode("utf-8")) <= 180 and not out.endswith((" ", "."))
+    assert sf("a" * 400 + ".pdf", "rid").endswith(".pdf")
+    assert sf("a" * 149 + " " + "b" * 40, "rid")[-1] not in " ."
+
+
+def test_assign_filenames_is_independent_of_selection() -> None:
+    items = [
+        {"id": "r1", "type": "file", "filename": "notes.pdf", "title": "x"},
+        {"id": "r2", "type": "file", "filename": "notes (r3).pdf", "title": "x"},
+        {"id": "r3", "type": "file", "filename": "Notes.pdf", "title": "x"},
+        {"id": "r4", "type": "link", "filename": "", "title": "site"},
+    ]
+    names = resources.assign_filenames(items)
+    assert names == {"r1": "notes.pdf", "r2": "notes (r3).pdf", "r3": "Notes (r3-2).pdf"}
 
 
 @respx.mock
@@ -132,87 +150,159 @@ def test_list_resources_orders_by_section_and_staff_ordering(logged_in_config) -
         resources.list_resources("cs101", section="nope")
 
 
-@respx.mock
-def test_download_resources_writes_files_safely(logged_in_config, tmp_path: Path) -> None:
+BASE = "https://piazza.com/class_profile/get_resource/net_cs101"
+
+
+def _mock_listing() -> None:
     respx.post("https://piazza.com/logic/api").mock(side_effect=_mock_rpc(_status()))
     respx.get(COURSE_PAGE).mock(return_value=httpx.Response(200, text=_page(RAW_RESOURCES)))
-    base = "https://piazza.com/class_profile/get_resource/net_cs101"
+
+
+@respx.mock
+def test_download_resources_writes_files_safely(logged_in_config, tmp_path: Path) -> None:
+    _mock_listing()
     # r_lec1 redirects to an external CDN: the session cookie must not follow it.
-    respx.get(f"{base}/r_lec1").mock(
+    respx.get(f"{BASE}/r_lec1").mock(
         return_value=httpx.Response(302, headers={"Location": "https://cdn.example.net/f/1"})
     )
     cdn = respx.get("https://cdn.example.net/f/1").mock(
-        return_value=httpx.Response(
-            200, content=b"%PDF-1", headers={"Content-Disposition": "inline; filename=\"Lecture 1.pdf\""}
-        )
+        return_value=httpx.Response(200, content=b"%PDF-1", headers={"Set-Cookie": "tracker=1; Domain=piazza.com"})
     )
-    # Same file name as r_lec1 via RFC 2231 header: must not clobber it.
-    respx.get(f"{base}/r_lec2").mock(
-        return_value=httpx.Response(
-            200, content=b"%PDF-2", headers={"Content-Disposition": "attachment; filename*=UTF-8''Lecture%201.pdf"}
-        )
-    )
-    respx.get(f"{base}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    respx.get(f"{BASE}/r_lec2").mock(return_value=httpx.Response(200, content=b"%PDF-2"))
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
 
     out = tmp_path / "out"
     data = resources.download_resources("cs101", out)
-    assert "Cookie" not in cdn.calls.last.request.headers
-    assert (data["downloaded"], data["exists"], data["skipped"]) == (3, 0, 2)
+    sent = cdn.calls.last.request.headers
+    assert "Cookie" not in sent and "Referer" not in sent
+    assert (data["downloaded"], data["exists"], data["skipped"], data["failed"]) == (3, 0, 2, 0)
     assert (out / "Lecture 1.pdf").read_bytes() == b"%PDF-1"
     assert (out / "Lecture 1 (r_lec2).pdf").read_bytes() == b"%PDF-2"
     assert (out / "passwd").read_bytes() == b"hw"  # traversal stripped
     assert sorted(p.name for p in out.iterdir()) == ["Lecture 1 (r_lec2).pdf", "Lecture 1.pdf", "passwd"]
 
-    again = resources.download_resources("cs101", out, ids=["r_hw1"])
-    assert again["results"][0]["status"] == "exists"
+    # Same path when downloaded alone, and existing files are skipped without a request.
+    calls_before = respx.calls.call_count
+    again = resources.download_resources("cs101", out, ids=["r_lec2", "r_hw1"])
+    assert [(r["status"], Path(r["path"]).name) for r in again["results"]] == [
+        ("exists", "Lecture 1 (r_lec2).pdf"),
+        ("exists", "passwd"),
+    ]
+    assert not any("get_resource" in str(c.request.url) for c in respx.calls[calls_before:])
+
     (out / "passwd").write_bytes(b"old")
     resources.download_resources("cs101", out, ids=["r_hw1"], overwrite=True)
     assert (out / "passwd").read_bytes() == b"hw"
 
     with pytest.raises(ValueError, match="Unknown resource id"):
         resources.download_resources("cs101", out, ids=["missing"])
+    with pytest.raises(ValueError, match="outside section"):
+        resources.download_resources("cs101", out, ids=["r_hw1"], section="lecture")
+    with pytest.raises(ValueError, match="cannot be empty"):
+        resources.download_resources("cs101", out, section="  ")
+
+
+@pytest.mark.skipif(not hasattr(Path, "symlink_to"), reason="symlinks unsupported")
+@respx.mock
+def test_download_does_not_follow_symlinks(logged_in_config, tmp_path: Path) -> None:
+    _mock_listing()
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"keep")
+    try:
+        (out / "passwd").symlink_to(victim)
+    except OSError:
+        pytest.skip("cannot create symlinks here")
+    res = resources.download_resources("cs101", out, ids=["r_hw1"])
+    assert res["results"][0]["status"] == "exists"
+    resources.download_resources("cs101", out, ids=["r_hw1"], overwrite=True)
+    assert victim.read_bytes() == b"keep"
+    assert not (out / "passwd").is_symlink() and (out / "passwd").read_bytes() == b"hw"
 
 
 @respx.mock
-def test_download_failure_leaves_no_partial_file(logged_in_config, tmp_path: Path) -> None:
-    respx.post("https://piazza.com/logic/api").mock(side_effect=_mock_rpc(_status()))
-    respx.get(COURSE_PAGE).mock(return_value=httpx.Response(200, text=_page(RAW_RESOURCES)))
-    respx.get("https://piazza.com/class_profile/get_resource/net_cs101/r_hw1").mock(
-        return_value=httpx.Response(404)
+def test_download_failures_are_per_item_and_leave_no_partial_files(logged_in_config, tmp_path: Path) -> None:
+    _mock_listing()
+
+    class _Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"partial"
+            raise httpx.ReadError("connection reset")
+
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(404))
+    respx.get(f"{BASE}/r_lec1").mock(return_value=httpx.Response(200, stream=_Broken()))
+    # An HTML page (e.g. a sign-in or error page) must not be saved as the PDF.
+    respx.get(f"{BASE}/r_lec2").mock(
+        return_value=httpx.Response(200, text="<html>login</html>", headers={"Content-Type": "text/html"})
     )
     out = tmp_path / "out"
-    with pytest.raises(PiazzaError, match="HTTP 404"):
-        resources.download_resources("cs101", out, ids=["r_hw1"])
-    assert list(out.iterdir()) == []
-
-    def _broken_stream(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadError("connection reset", request=request)
-
-    respx.get("https://piazza.com/class_profile/get_resource/net_cs101/r_lec1").mock(side_effect=_broken_stream)
-    with pytest.raises(httpx.ReadError):
-        resources.download_resources("cs101", out, ids=["r_lec1"])
+    data = resources.download_resources("cs101", out)
+    status = {r["id"]: (r["status"], r.get("reason", "")) for r in data["results"]}
+    assert status["r_hw1"][0] == "failed" and "404" in status["r_hw1"][1]
+    assert status["r_lec1"][0] == "failed" and "Network error" in status["r_lec1"][1]
+    assert status["r_lec2"][0] == "failed" and "web page" in status["r_lec2"][1]
+    assert data["failed"] == 3
     assert list(out.iterdir()) == []
 
 
 @respx.mock
-def test_cli_resources_list_download_and_usage(logged_in_config, tmp_path: Path) -> None:
-    respx.post("https://piazza.com/logic/api").mock(side_effect=_mock_rpc(_status()))
-    respx.get(COURSE_PAGE).mock(return_value=httpx.Response(200, text=_page(RAW_RESOURCES)))
-    respx.get("https://piazza.com/class_profile/get_resource/net_cs101/r_hw1").mock(
-        return_value=httpx.Response(200, content=b"hw")
+def test_stream_get_redirect_and_status_rules(logged_in_config) -> None:
+    from piazza_cli.client import PiazzaClient
+    from piazza_cli.config import AuthError
+
+    respx.get("https://piazza.com/a").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://piazza.com:8443/b"})
     )
+    other_port = respx.get("https://piazza.com:8443/b").mock(return_value=httpx.Response(200, content=b"x"))
+    respx.get("https://piazza.com/login-redirect").mock(
+        return_value=httpx.Response(302, headers={"Location": "/account/login?next=/x"})
+    )
+    respx.get("https://piazza.com/downgrade").mock(
+        return_value=httpx.Response(302, headers={"Location": "http://cdn.example.net/x"})
+    )
+    respx.get("https://piazza.com/nolocation").mock(return_value=httpx.Response(302))
+    respx.get("https://piazza.com/empty").mock(return_value=httpx.Response(204))
+    respx.get("https://piazza.com/forbidden").mock(return_value=httpx.Response(403))
+
+    with PiazzaClient.from_config() as c:
+        with c.stream_get("/a") as r:
+            r.read()
+        assert "Cookie" not in other_port.calls.last.request.headers
+        with pytest.raises(AuthError), c.stream_get("/login-redirect"):
+            pass
+        for path in ("/downgrade", "/nolocation", "/empty"):
+            with pytest.raises(PiazzaError), c.stream_get(path):
+                pass
+        with pytest.raises(AuthError), c.stream_get("/forbidden"):
+            pass
+        with pytest.raises(PiazzaError), c.stream_get("/forbidden", forbidden_is_auth=False):
+            pass
+
+
+@respx.mock
+def test_cli_resources_list_download_and_usage(logged_in_config, tmp_path: Path, monkeypatch) -> None:
+    _mock_listing()
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    respx.get(f"{BASE}/r_lec1").mock(return_value=httpx.Response(500))
 
     res = runner.invoke(app, ["resources", "cs101", "--json", "-s", "homework"])
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["count"] == 1
 
-    res = runner.invoke(app, ["resources", "cs101", "-d", "r_hw1", "-o", str(tmp_path), "--json"])
+    # Default --out is ./<alias>-resources
+    monkeypatch.chdir(tmp_path)
+    res = runner.invoke(app, ["resources", "cs101", "-d", "r_hw1", "--json"])
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["downloaded"] == 1
+    assert (tmp_path / "cs101-resources" / "passwd").read_bytes() == b"hw"
 
-    res = runner.invoke(app, ["resources", "cs101", "-d", "all,r_hw1", "--json"])
-    assert res.exit_code == 2
-    res = runner.invoke(app, ["resources", "cs101", "--overwrite", "--json"])
-    assert res.exit_code == 2
-    res = runner.invoke(app, ["resources", "cs101", "-s", "nope", "--json"])
-    assert res.exit_code == 2
+    # A per-item failure still prints the results, then exits 4.
+    res = runner.invoke(app, ["resources", "cs101", "-d", "r_lec1", "--json"])
+    assert res.exit_code == 4
+    assert json.loads(res.output)["failed"] == 1
+
+    for argv in (["-d", "all,r_hw1"], ["--overwrite"], ["-s", "nope"], ["-s", ""]):
+        res = runner.invoke(app, ["resources", "cs101", "--json", *argv])
+        assert res.exit_code == 2, argv

@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
-from email.message import Message
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from piazza_cli.client import PiazzaClient, PiazzaError
+import httpx
+
+from piazza_cli.client import PiazzaClient, PiazzaError, sanitize_http_error
 from piazza_cli.config import Config, load_config
 from piazza_cli.courses import resolve_class
 from piazza_cli.formatting import html_to_text
@@ -21,7 +23,10 @@ _UNSAFE_FILENAME_RE = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
 _WINDOWS_RESERVED = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
-_MAX_FILENAME = 150
+_EDGE_RE = re.compile(r"^[\s.]+|[\s.]+$")
+_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
+# Bytes, not characters: most filesystems cap a name at 255 bytes; leave room for a dedup suffix.
+_MAX_FILENAME_BYTES = 180
 
 
 def course_page_path(raw: dict[str, Any]) -> str:
@@ -56,7 +61,16 @@ def _sections(raw: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _http_url(value: Any) -> str:
     text = str(value or "").strip()
-    return text if urlparse(text).scheme in ("http", "https") else ""
+    try:
+        parsed = urlparse(text)
+        ok = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    except ValueError:
+        return ""
+    return text if ok else ""
+
+
+def resource_download_path(nid: str, resource_id: str) -> str:
+    return f"/class_profile/get_resource/{quote(nid, safe='')}/{quote(resource_id, safe='')}"
 
 
 def summarize_resources(
@@ -65,7 +79,6 @@ def summarize_resources(
     items: list[dict[str, Any]],
     *,
     base_url: str,
-    client: PiazzaClient | None = None,
 ) -> list[dict[str, Any]]:
     """Normalize raw resource records, ordered by section and then by the staff's ordering."""
     sections = _sections(raw)
@@ -86,8 +99,7 @@ def summarize_resources(
         section = str(cfg.get("section") or "")
         content = r.get("content")
         if rtype == "file":
-            path = (client.resource_download_path(nid, rid) if client else f"/class_profile/get_resource/{nid}/{rid}")
-            url = base_url.rstrip("/") + path
+            url = base_url.rstrip("/") + resource_download_path(nid, rid)
             text = ""
         elif rtype == "link":
             url, text = _http_url(content), ""
@@ -119,9 +131,11 @@ def summarize_resources(
 
 
 def _filter_section(resources: list[dict[str, Any]], section: str | None) -> list[dict[str, Any]]:
-    if not section:
+    if section is None:
         return resources
     needle = section.strip().lower()
+    if not needle:
+        raise ValueError("--section cannot be empty.")
     exact = [r for r in resources if needle in (r["section"].lower(), r["section_title"].lower())]
     if exact:
         return exact
@@ -132,13 +146,10 @@ def _filter_section(resources: list[dict[str, Any]], section: str | None) -> lis
     return partial
 
 
-def _fetch_listing(
-    c: PiazzaClient, ref: str, cfg: Config, section: str | None
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _fetch_listing(c: PiazzaClient, ref: str, cfg: Config) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     cls, raw = resolve_class(ref, client=c, cfg=cfg)
     page = c.get_page(course_page_path(raw))
-    items = summarize_resources(cls["id"], raw, parse_resources_html(page), base_url=c.base_url, client=c)
-    return cls, _filter_section(items, section)
+    return cls, summarize_resources(cls["id"], raw, parse_resources_html(page), base_url=c.base_url)
 
 
 def list_resources(
@@ -152,7 +163,8 @@ def list_resources(
     cfg = cfg or load_config()
 
     def _go(c: PiazzaClient) -> dict[str, Any]:
-        cls, items = _fetch_listing(c, ref, cfg, section)
+        cls, items = _fetch_listing(c, ref, cfg)
+        items = _filter_section(items, section)
         return {"class_alias": cls["alias"], "class_id": cls["id"], "count": len(items), "resources": items}
 
     if client is not None:
@@ -161,53 +173,154 @@ def list_resources(
         return _go(c)
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    return text.encode("utf-8")[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+
+
+def _split_ext(name: str) -> tuple[str, str]:
+    stem, dot, ext = name.rpartition(".")
+    if dot and stem and 0 < len(ext) <= 10 and ext.isalnum():
+        return stem, f".{ext}"
+    return name, ""
+
+
+def _compose(stem: str, suffix: str, ext: str) -> str:
+    budget = _MAX_FILENAME_BYTES - len(suffix.encode("utf-8")) - len(ext.encode("utf-8"))
+    stem = _truncate_utf8(stem, budget).rstrip(" .") or "_"
+    return f"{stem}{suffix}{ext}"
+
+
+def safe_filename(name: str, fallback: str) -> str:
+    """Make a single, cross-platform-safe file name (no directories, no reserved names, bounded bytes)."""
+    base = _EDGE_RE.sub("", _UNSAFE_FILENAME_RE.sub("_", name.replace("\\", "/").rsplit("/", 1)[-1]))
+    if not base:
+        base = _EDGE_RE.sub("", _UNSAFE_FILENAME_RE.sub("_", fallback.replace("\\", "/").replace("/", "_")))
+    if not base:
+        base = "resource"
+    stem, ext = _split_ext(base)
+    if stem.split(".")[0].rstrip(" ").lower() in _WINDOWS_RESERVED:
+        stem = f"_{stem}"
+    return _compose(stem, "", ext)
+
+
+def assign_filenames(resources: list[dict[str, Any]]) -> dict[str, str]:
+    """Map each file resource id to a unique local file name.
+
+    Names depend only on the full class listing (not on which resources are selected), so the same
+    resource always lands at the same path and two resources never share one.
+    """
+    files = [r for r in resources if r["type"] == "file"]
+    bases = {r["id"]: safe_filename(r["filename"] or r["title"], r["id"]) for r in files}
+    counts: dict[str, int] = {}
+    for name in bases.values():
+        counts[name.lower()] = counts.get(name.lower(), 0) + 1
+    used = {n.lower() for n in bases.values()}
+    names: dict[str, str] = {}
+    claimed: set[str] = set()
+    for r in files:
+        base = bases[r["id"]]
+        if counts[base.lower()] == 1 or base.lower() not in claimed:
+            names[r["id"]] = base
+            claimed.add(base.lower())
+            continue
+        stem, ext = _split_ext(base)
+        tag = _ID_SAFE_RE.sub("_", r["id"])[:40] or "dup"
+        n = 1
+        candidate = _compose(stem, f" ({tag})", ext)
+        while candidate.lower() in used:
+            n += 1
+            candidate = _compose(stem, f" ({tag}-{n})", ext)
+        used.add(candidate.lower())
+        claimed.add(candidate.lower())
+        names[r["id"]] = candidate
+    return names
+
+
+def _select(resources: list[dict[str, Any]], ids: list[str] | None, all_ids: set[str], section: str | None) -> list[dict[str, Any]]:
+    if ids is None:
+        return resources
+    by_id = {r["id"]: r for r in resources}
+    missing = [i for i in ids if i not in by_id]
+    if missing:
+        hint = ""
+        if section is not None and any(i in all_ids for i in missing):
+            hint = f" (some exist but are outside section {section!r})"
+        raise ValueError(
+            f"Unknown resource id(s): {', '.join(missing)}{hint}. List them with `piazza resources <class>`."
+        )
+    seen: set[str] = set()
+    return [by_id[i] for i in ids if not (i in seen or seen.add(i))]
+
+
 def _current_umask() -> int:
     mask = os.umask(0o022)
     os.umask(mask)
     return mask
 
 
-def safe_filename(name: str, fallback: str) -> str:
-    """Make a single, cross-platform-safe file name (no directories, no reserved names)."""
-    base = name.replace("\\", "/").rsplit("/", 1)[-1]
-    base = _UNSAFE_FILENAME_RE.sub("_", base).strip().strip(".").strip()
-    if not base:
-        base = _UNSAFE_FILENAME_RE.sub("_", fallback).strip(". ") or "resource"
-    stem, dot, ext = base.rpartition(".")
-    if not dot:
-        stem, ext = base, ""
-    if stem.split(".")[0].lower() in _WINDOWS_RESERVED:
-        stem = f"_{stem}"
-    if len(stem) + len(ext) + 1 > _MAX_FILENAME:
-        stem = stem[: max(1, _MAX_FILENAME - len(ext) - 1)]
-    return f"{stem}.{ext}" if ext else stem
-
-
-def _disposition_filename(header: str | None) -> str:
-    if not header:
-        return ""
-    msg = Message()
-    msg["content-disposition"] = header
+def _publish(tmp_name: str, target: Path, *, overwrite: bool) -> bool:
+    """Move a finished temp file into place. Without overwrite, never replace an existing entry (atomic)."""
+    if overwrite:
+        os.replace(tmp_name, target)
+        return True
+    if sys.platform == "win32":
+        try:
+            os.rename(tmp_name, target)  # fails if target exists
+        except FileExistsError:
+            return False
+        return True
     try:
-        return msg.get_filename() or ""
-    except (ValueError, TypeError, LookupError):
-        return ""
+        os.link(tmp_name, target)  # fails if target exists, including a dangling symlink
+    except FileExistsError:
+        return False
+    except OSError:
+        # Filesystem without hard links (e.g. FAT/exFAT): reserve the name exclusively, then fill it.
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            return False
+        os.close(fd)
+        os.replace(tmp_name, target)
+        return True
+    os.unlink(tmp_name)
+    return True
 
 
-def _select(resources: list[dict[str, Any]], ids: list[str] | None) -> list[dict[str, Any]]:
-    if ids is None:
-        return resources
-    by_id = {r["id"]: r for r in resources}
-    missing = [i for i in ids if i not in by_id]
-    if missing:
-        raise ValueError(f"Unknown resource id(s): {', '.join(missing)}. List them with `piazza resources <class>`.")
-    seen: set[str] = set()
-    return [by_id[i] for i in ids if not (i in seen or seen.add(i))]
+def _looks_like_html(response: httpx.Response) -> bool:
+    ctype = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    return ctype in ("text/html", "application/xhtml+xml")
+
+
+def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name: str, overwrite: bool) -> dict[str, Any]:
+    target = root / name  # never resolved: an existing symlink is replaced, not followed
+    entry: dict[str, Any] = {"path": str(target)}
+    if os.path.lexists(target) and not overwrite:
+        return {**entry, "status": "exists"}
+    with c.stream_get(resource_download_path(nid, r["id"]), forbidden_is_auth=False) as response:
+        if _looks_like_html(response) and not name.lower().endswith((".htm", ".html")):
+            raise PiazzaError(
+                "Piazza returned a web page instead of the file (no access, or the session expired)."
+            )
+        fd, tmp_name = tempfile.mkstemp(prefix=".piazza-", suffix=".part", dir=root)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                for chunk in response.iter_bytes():
+                    fh.write(chunk)
+                    size += len(chunk)
+            os.chmod(tmp_name, 0o666 & ~_current_umask())
+            published = _publish(tmp_name, target, overwrite=overwrite)
+        finally:
+            if os.path.lexists(tmp_name):
+                os.unlink(tmp_name)
+    if not published:
+        return {**entry, "status": "exists"}
+    return {**entry, "status": "downloaded", "bytes": size}
 
 
 def download_resources(
     ref: str,
-    out_dir: Path,
+    out_dir: Path | None = None,
     *,
     ids: list[str] | None = None,
     section: str | None = None,
@@ -215,57 +328,34 @@ def download_resources(
     client: PiazzaClient | None = None,
     cfg: Config | None = None,
 ) -> dict[str, Any]:
-    """Download file resources (all, or the given ids) into out_dir. Links and text are reported, not fetched."""
+    """Download file resources (all, or the given ids) into out_dir (default ./<alias>-resources).
+
+    Links and text resources are reported, not fetched. A failure on one file is recorded and the rest
+    continue; an auth failure stops the batch.
+    """
     cfg = cfg or load_config()
 
     def _go(c: PiazzaClient) -> dict[str, Any]:
-        cls, items = _fetch_listing(c, ref, cfg, section)
-        chosen = _select(items, ids)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        root = out_dir.resolve()
-        used: set[str] = set()
+        cls, all_items = _fetch_listing(c, ref, cfg)
+        names = assign_filenames(all_items)
+        chosen = _select(_filter_section(all_items, section), ids, {r["id"] for r in all_items}, section)
+        target_dir = out_dir if out_dir is not None else Path.cwd() / f"{safe_filename(cls['alias'], cls['id'])}-resources"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        root = target_dir.resolve()
         results: list[dict[str, Any]] = []
         for r in chosen:
             entry: dict[str, Any] = {"id": r["id"], "title": r["title"], "type": r["type"], "section": r["section_title"]}
             if r["type"] != "file":
                 entry.update(status="skipped", reason=f"{r['type']} resource (not a file)", url=r["url"])
-                results.append(entry)
-                continue
-            with c.stream_get(c.resource_download_path(cls["id"], r["id"])) as response:
-                name = safe_filename(
-                    _disposition_filename(response.headers.get("content-disposition")) or r["filename"] or r["title"],
-                    r["id"],
-                )
-                if name.lower() in used:
-                    stem, dot, ext = name.rpartition(".")
-                    name = f"{stem} ({r['id']}).{ext}" if dot else f"{name} ({r['id']})"
-                used.add(name.lower())
-                target = (root / name).resolve()
-                if target.parent != root:
-                    raise PiazzaError(f"Refusing to write outside the output directory for resource {r['id']}.")
-                entry["path"] = str(target)
-                if target.exists() and not overwrite:
-                    entry.update(status="exists", bytes=target.stat().st_size)
-                    results.append(entry)
-                    continue
-                fd, tmp_name = tempfile.mkstemp(prefix=".piazza-", suffix=".part", dir=root)
-                size = 0
+            else:
                 try:
-                    with os.fdopen(fd, "wb") as fh:
-                        for chunk in response.iter_bytes():
-                            fh.write(chunk)
-                            size += len(chunk)
-                    os.chmod(tmp_name, 0o666 & ~_current_umask())
-                    os.replace(tmp_name, target)
-                except BaseException:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-                    raise
-            entry.update(status="downloaded", bytes=size)
+                    entry.update(_download_one(c, cls["id"], r, root, names[r["id"]], overwrite))
+                except PiazzaError as exc:
+                    entry.update(status="failed", reason=str(exc))
+                except httpx.HTTPError as exc:
+                    entry.update(status="failed", reason=f"Network error: {sanitize_http_error(exc)}")
             results.append(entry)
-        counts = {s: sum(1 for x in results if x["status"] == s) for s in ("downloaded", "exists", "skipped")}
+        counts = {s: sum(1 for x in results if x["status"] == s) for s in ("downloaded", "exists", "skipped", "failed")}
         return {"class_alias": cls["alias"], "class_id": cls["id"], "out_dir": str(root), **counts, "results": results}
 
     if client is not None:

@@ -843,11 +843,7 @@ def cmd_resources(
     ids = None if tokens[0].lower() == "all" else tokens
 
     def fetch() -> dict[str, Any]:
-        target = out
-        if target is None:
-            cls, _ = courses.resolve_class(class_ref)
-            target = Path.cwd() / f"{resources.safe_filename(cls['alias'], cls['id'])}-resources"
-        return resources.download_resources(class_ref, target, ids=ids, section=section, overwrite=overwrite)
+        return resources.download_resources(class_ref, out, ids=ids, section=section, overwrite=overwrite)
 
     def render_download(data: dict[str, Any]) -> None:
         for r in data["results"]:
@@ -855,15 +851,19 @@ def cmd_resources(
                 console.print(f"[green]downloaded[/green] {_esc(r['path'])} [dim]({r['bytes']:,} bytes)[/dim]")
             elif r["status"] == "exists":
                 console.print(f"[yellow]exists[/yellow]     {_esc(r['path'])} [dim](use --overwrite)[/dim]")
+            elif r["status"] == "failed":
+                console.print(f"[red]failed[/red]     {_esc(r['title'])}: {_esc(r['reason'])}")
             else:
                 link = f" {_esc(r['url'])}" if r.get("url") else ""
                 console.print(f"[dim]skipped[/dim]    {_esc(r['title'])}: {_esc(r['reason'])}{link}")
         console.print(
-            f"\n{data['downloaded']} downloaded, {data['exists']} already present, {data['skipped']} skipped "
-            f"-> {_esc(data['out_dir'])}"
+            f"\n{data['downloaded']} downloaded, {data['exists']} already present, {data['skipped']} skipped, "
+            f"{data['failed']} failed -> {_esc(data['out_dir'])}"
         )
 
-    _run(state, fetch, render_download)
+    data = _run(state, fetch, render_download)
+    if data and data.get("failed"):
+        raise typer.Exit(code=4)
 
 
 @app.command("feed")

@@ -13,7 +13,7 @@ from http.cookiejar import Cookie
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -23,6 +23,7 @@ from piazza_cli.config import (
     DEFAULT_BASE_URL,
     load_config,
     persist_rotated_cookies,
+    url_origin,
 )
 
 _BASE36_DIGITS = string.digits + string.ascii_lowercase
@@ -136,6 +137,7 @@ class PiazzaClient:
         self._host = (urlparse(self.base_url).hostname or "piazza.com").lower()
         self._cookie_seq: dict[tuple[str | None, str | None, str], int] = {}
         self._seq_counter = 0
+        self._external_client: httpx.Client | None = None
         jar = httpx.Cookies()
         self._client = httpx.Client(
             timeout=timeout,
@@ -204,6 +206,8 @@ class PiazzaClient:
 
     def close(self) -> None:
         self._client.close()
+        if self._external_client is not None:
+            self._external_client.close()
 
     def __enter__(self) -> PiazzaClient:
         return self
@@ -624,47 +628,84 @@ class PiazzaClient:
     # --- Plain HTTP (non-RPC) pages and files ------------------------------------------
 
     _MAX_REDIRECTS = 5
+    _LOGIN_PATH_RE = re.compile(r"(?:^/$|login|signup|sign_in|/account/)", re.I)
 
-    def _page_headers(self, url: str, accept: str) -> dict[str, str]:
-        """Headers for a GET; Piazza cookies are only attached for https URLs on the Piazza host."""
-        headers = {"Accept": accept}
-        parsed = urlparse(url)
-        base = urlparse(self.base_url)
-        if parsed.scheme == base.scheme and (parsed.hostname or "").lower() == self._host and parsed.port == base.port:
-            ordered = self._matching_cookies_for(parsed.path or "/")
-            if ordered:
-                headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
-        return headers
+    def _is_piazza_origin(self, url: str) -> bool:
+        try:
+            return url_origin(url) == url_origin(self.base_url)
+        except ValueError:
+            return False
+
+    def _external_http(self) -> httpx.Client:
+        """A cookie-less client for redirect hops off the Piazza origin (never shares the session jar)."""
+        if self._external_client is None:
+            self._external_client = httpx.Client(timeout=self._timeout, follow_redirects=False)
+        return self._external_client
 
     @contextmanager
-    def stream_get(self, path_or_url: str, *, accept: str = "*/*") -> Iterator[httpx.Response]:
-        """Stream a GET, following redirects manually so cookies never leak to other hosts."""
+    def stream_get(
+        self,
+        path_or_url: str,
+        *,
+        accept: str = "*/*",
+        forbidden_is_auth: bool = True,
+    ) -> Iterator[httpx.Response]:
+        """Stream a GET, following redirects manually.
+
+        Session cookies are only ever sent to (and accepted from) the exact Piazza origin; other hops
+        go through a separate cookie-less client. Only a 2xx final response is yielded.
+        """
         url = urljoin(self.base_url + "/", path_or_url)
         for _ in range(self._MAX_REDIRECTS + 1):
-            request = self._client.build_request("GET", url, headers=self._page_headers(url, accept))
-            for name in ("X-Requested-With", "Content-Type", "Origin"):
-                request.headers.pop(name, None)
-            response = self._client.send(request, stream=True)
-            if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
-                next_url = urljoin(url, response.headers["location"])
-                response.close()
-                if urlparse(next_url).scheme not in ("http", "https"):
-                    raise PiazzaError("Piazza redirected to an unsupported URL scheme.")
-                url = next_url
-                continue
+            same_origin = self._is_piazza_origin(url)
+            headers = {"Accept": accept, "User-Agent": "Mozilla/5.0 (compatible; piazza-cli)"}
+            try:
+                request_path = urlparse(url).path or "/"
+                if same_origin:
+                    ordered = self._matching_cookies_for(request_path)
+                    if ordered:
+                        headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
+                request = httpx.Request("GET", url, headers=headers)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise PiazzaError("Piazza returned an invalid download URL.") from exc
+            sender = self._client if same_origin else self._external_http()
+            response = sender.send(request, stream=True)
             try:
                 self.last_status_code = response.status_code
-                if response.status_code in (401, 403):
+                if same_origin:
+                    self._sync_rotated_cookies(response, request_path)
+                if 300 <= response.status_code < 400:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise PiazzaError(f"Piazza returned HTTP {response.status_code} without a redirect target.")
+                    try:
+                        next_url = urljoin(url, location)
+                        next_parsed = urlparse(next_url)
+                    except ValueError as exc:
+                        raise PiazzaError("Piazza redirected to an invalid URL.") from exc
+                    if next_parsed.scheme not in ("http", "https"):
+                        raise PiazzaError("Piazza redirected to an unsupported URL scheme.")
+                    if urlparse(url).scheme == "https" and next_parsed.scheme != "https":
+                        raise PiazzaError("Refusing to follow a redirect from HTTPS to plain HTTP.")
+                    if self._is_piazza_origin(next_url) and self._LOGIN_PATH_RE.search(next_parsed.path or "/"):
+                        raise AuthError(
+                            "Piazza redirected to its sign-in page; your session may have expired. "
+                            "Run `piazza auth login` to sign in again."
+                        )
+                    url = next_url
+                    continue
+                if response.status_code in (401, 403) and same_origin and forbidden_is_auth:
                     raise AuthError(
                         f"Piazza rejected the session (HTTP {response.status_code}). "
                         "Run `piazza auth login` to sign in again."
                     )
-                if response.status_code >= 400:
-                    raise PiazzaError(f"Piazza returned HTTP {response.status_code} for {urlparse(url).path}.")
+                if not 200 <= response.status_code < 300 or response.status_code == 204:
+                    where = "Piazza" if same_origin else "The download host"
+                    raise PiazzaError(f"{where} returned HTTP {response.status_code}.")
                 yield response
+                return
             finally:
                 response.close()
-            return
         raise PiazzaError("Too many redirects from Piazza.")
 
     def get_page(self, path: str) -> str:
@@ -672,9 +713,6 @@ class PiazzaClient:
         with self.stream_get(path, accept="text/html,application/xhtml+xml") as response:
             response.read()
             return response.text
-
-    def resource_download_path(self, nid: str, resource_id: str) -> str:
-        return f"/class_profile/get_resource/{quote(nid, safe='')}/{quote(resource_id, safe='')}"
 
     def mark_unread(self, nid: str, post_id: str) -> Any:
         return self.rpc("content.mark_unread", {"cid": post_id}, nid=nid)
