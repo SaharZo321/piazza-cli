@@ -10,8 +10,10 @@ import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
@@ -618,6 +620,61 @@ class PiazzaClient:
         if not isinstance(result, dict):
             raise PiazzaError(f"Post {cid} was not found or returned an unexpected payload.")
         return result
+
+    # --- Plain HTTP (non-RPC) pages and files ------------------------------------------
+
+    _MAX_REDIRECTS = 5
+
+    def _page_headers(self, url: str, accept: str) -> dict[str, str]:
+        """Headers for a GET; Piazza cookies are only attached for https URLs on the Piazza host."""
+        headers = {"Accept": accept}
+        parsed = urlparse(url)
+        base = urlparse(self.base_url)
+        if parsed.scheme == base.scheme and (parsed.hostname or "").lower() == self._host and parsed.port == base.port:
+            ordered = self._matching_cookies_for(parsed.path or "/")
+            if ordered:
+                headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
+        return headers
+
+    @contextmanager
+    def stream_get(self, path_or_url: str, *, accept: str = "*/*") -> Iterator[httpx.Response]:
+        """Stream a GET, following redirects manually so cookies never leak to other hosts."""
+        url = urljoin(self.base_url + "/", path_or_url)
+        for _ in range(self._MAX_REDIRECTS + 1):
+            request = self._client.build_request("GET", url, headers=self._page_headers(url, accept))
+            for name in ("X-Requested-With", "Content-Type", "Origin"):
+                request.headers.pop(name, None)
+            response = self._client.send(request, stream=True)
+            if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+                next_url = urljoin(url, response.headers["location"])
+                response.close()
+                if urlparse(next_url).scheme not in ("http", "https"):
+                    raise PiazzaError("Piazza redirected to an unsupported URL scheme.")
+                url = next_url
+                continue
+            try:
+                self.last_status_code = response.status_code
+                if response.status_code in (401, 403):
+                    raise AuthError(
+                        f"Piazza rejected the session (HTTP {response.status_code}). "
+                        "Run `piazza auth login` to sign in again."
+                    )
+                if response.status_code >= 400:
+                    raise PiazzaError(f"Piazza returned HTTP {response.status_code} for {urlparse(url).path}.")
+                yield response
+            finally:
+                response.close()
+            return
+        raise PiazzaError("Too many redirects from Piazza.")
+
+    def get_page(self, path: str) -> str:
+        """Fetch an HTML page from Piazza (with the session cookies) and return its text."""
+        with self.stream_get(path, accept="text/html,application/xhtml+xml") as response:
+            response.read()
+            return response.text
+
+    def resource_download_path(self, nid: str, resource_id: str) -> str:
+        return f"/class_profile/get_resource/{quote(nid, safe='')}/{quote(resource_id, safe='')}"
 
     def mark_unread(self, nid: str, post_id: str) -> Any:
         return self.rpc("content.mark_unread", {"cid": post_id}, nid=nid)

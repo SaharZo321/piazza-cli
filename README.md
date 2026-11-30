@@ -65,6 +65,10 @@ piazza classes [--all]                                # list enrolled classes + 
 piazza browse "3961" [--term "Fall 2026"] [--school ...]  # search joinable classes at your school
 piazza info cs101                                     # syllabus, office hours, folders, staff
 piazza folders cs101                                  # list folder/tag names
+piazza resources cs101                                # course resources (lecture notes, homework files, links)
+piazza resources cs101 -s "lecture notes"             # one resource section
+piazza resources cs101 -d all -o ./cs101-files        # download all files (skips existing; --overwrite to replace)
+piazza resources cs101 -d <id>,<id>                   # download specific resources by ID
 piazza feed cs101 --limit 20 --folder hw1             # recent or filtered class feed
 piazza feed cs101 --filter unread                     # filters: all, unread, unanswered, following, instructors, mine
 piazza unread [cs101]                                 # unread posts (one or all classes)

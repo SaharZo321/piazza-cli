@@ -270,12 +270,18 @@ def get_class_info(
                     }
                 )
 
+        names = _staff_names(raw, staff)
+        office_hours = _office_hours_entries(raw.get("office_hours"), names)
+        general_raw = raw.get("general_information")
+        if general_raw in (None, "", [], {}):
+            general_raw = raw.get("general_info")
         return {
             **cls,
-            "description": html_to_text(raw.get("course_description")),
-            "syllabus": html_to_text(raw.get("syllabus")),
-            "office_hours": html_to_text(raw.get("office_hours")),
-            "general_info": html_to_text(raw.get("general_info")),
+            "description": _rich_text(raw.get("course_description")),
+            "syllabus": _rich_text(raw.get("syllabus")),
+            "office_hours": _office_hours_text(raw.get("office_hours"), office_hours),
+            "office_hours_entries": office_hours,
+            "general_info": _rich_text(general_raw),
             "start_date": raw.get("start_date"),
             "end_date": raw.get("end_date"),
             "staff": staff,
@@ -285,6 +291,74 @@ def get_class_info(
         return _fetch(client)
     with PiazzaClient.from_config(cfg) as c:
         return _fetch(c)
+
+
+def _rich_text(value: Any) -> str:
+    """Convert a Piazza rich-text field to plain text.
+
+    Most fields are HTML strings, but some classes return lists of sections
+    (e.g. ``general_information``) or dicts. Never crash on an unexpected shape.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return html_to_text(value)
+    if isinstance(value, list):
+        parts = [_rich_text(item) for item in value]
+        return "\n\n".join(p for p in parts if p)
+    if isinstance(value, dict):
+        title = value.get("title") or value.get("name") or value.get("subject")
+        body = value.get("content") or value.get("text") or value.get("body") or value.get("value")
+        if title is not None or body is not None:
+            title_text = _rich_text(title)
+            body_text = _rich_text(body)
+            return "\n".join(p for p in (title_text, body_text) if p)
+        parts = [_rich_text(v) for v in value.values()]
+        return "\n\n".join(p for p in parts if p)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _staff_names(raw: dict[str, Any], staff: list[dict[str, Any]]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    profs = raw.get("profs")
+    if isinstance(profs, list):
+        for p in profs:
+            if isinstance(p, dict) and p.get("id") and p.get("name"):
+                names[str(p["id"])] = str(p["name"])
+    for s in staff:
+        if s.get("id") and s.get("name"):
+            names[str(s["id"])] = str(s["name"])
+    return names
+
+
+def _office_hours_entries(value: Any, names: dict[str, str]) -> list[dict[str, str]]:
+    """Parse Piazza's structured office hours (``{user_id: {"time", "location"}}``)."""
+    if not isinstance(value, dict):
+        return []
+    entries: list[dict[str, str]] = []
+    for uid, slot in value.items():
+        if isinstance(slot, dict):
+            time = _rich_text(slot.get("time"))
+            location = _rich_text(slot.get("location"))
+        else:
+            time, location = _rich_text(slot), ""
+        if not time and not location:
+            continue
+        entries.append({"id": str(uid), "name": names.get(str(uid), ""), "time": time, "location": location})
+    return entries
+
+
+def _office_hours_text(value: Any, entries: list[dict[str, str]]) -> str:
+    if not isinstance(value, dict):
+        return _rich_text(value)
+    lines: list[str] = []
+    for e in entries:
+        who = e["name"] or e["id"]
+        detail = " | ".join(p for p in (e["time"], e["location"]) if p)
+        lines.append(f"- {who}: {detail}")
+    return "\n".join(lines)
 
 
 def _safe_int(value: Any, default: int, *, field: str) -> int:

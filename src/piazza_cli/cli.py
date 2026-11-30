@@ -17,7 +17,7 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 from rich.table import Table
 
-from piazza_cli import __version__, auth, courses, posts
+from piazza_cli import __version__, auth, courses, posts, resources
 from piazza_cli.client import PiazzaClient, PiazzaError, sanitize_http_error
 from piazza_cli.config import (
     AuthError,
@@ -786,6 +786,84 @@ def cmd_folders(
             console.print(f"  - {_esc(f)}")
 
     _run(state, fetch, render)
+
+
+@app.command("resources")
+def cmd_resources(
+    ctx: typer.Context,
+    class_ref: str = typer.Argument(..., help="Class alias, course number, partial name, or Piazza ID."),
+    section: Optional[str] = typer.Option(
+        None, "--section", "-s", help="Only this resource section (name or title, e.g. 'lecture notes')."
+    ),
+    download: Optional[list[str]] = typer.Option(
+        None,
+        "--download",
+        "-d",
+        help="Download files: 'all' (respects --section) or resource IDs (repeat or comma-separate).",
+    ),
+    out: Optional[Path] = typer.Option(
+        None, "--out", "-o", help="Download directory (default: ./<alias>-resources).", file_okay=False
+    ),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace files that already exist in --out."),
+    as_json: JsonOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """List (or download) course resources: lecture notes, homework files, links, and more."""
+    state = _state(ctx, as_json=as_json, pretty=pretty)
+
+    if download is None:
+        if out is not None or overwrite:
+            _fail(state, "usage", "--out and --overwrite only apply with --download.", 2)
+
+        def render_list(data: dict[str, Any]) -> None:
+            if not data["resources"]:
+                console.print("No resources found for this class.")
+                return
+            table = _table(f"{data['class_alias']} resources ({data['count']})")
+            table.add_column("ID", style="dim", no_wrap=True)
+            table.add_column("Section", style="magenta")
+            table.add_column("Title", style="bold")
+            table.add_column("Type", style="cyan")
+            table.add_column("Date", style="dim")
+            for r in data["resources"]:
+                table.add_row(
+                    _esc(r["id"]), _esc(r["section_title"]), _esc(r["title"]), _esc(r["type"]), _esc(r["date"] or "-")
+                )
+            console.print(table)
+            console.print(f"[dim]Download with: piazza resources {_esc(data['class_alias'])} --download all[/dim]")
+
+        _run(state, lambda: resources.list_resources(class_ref, section=section), render_list)
+        return
+
+    tokens = [t.strip() for value in download for t in value.split(",") if t.strip()]
+    if not tokens:
+        _fail(state, "usage", "--download needs 'all' or at least one resource ID.", 2)
+    if "all" in (t.lower() for t in tokens) and len(tokens) > 1:
+        _fail(state, "usage", "Pass either --download all or specific resource IDs, not both.", 2)
+    ids = None if tokens[0].lower() == "all" else tokens
+
+    def fetch() -> dict[str, Any]:
+        target = out
+        if target is None:
+            cls, _ = courses.resolve_class(class_ref)
+            target = Path.cwd() / f"{resources.safe_filename(cls['alias'], cls['id'])}-resources"
+        return resources.download_resources(class_ref, target, ids=ids, section=section, overwrite=overwrite)
+
+    def render_download(data: dict[str, Any]) -> None:
+        for r in data["results"]:
+            if r["status"] == "downloaded":
+                console.print(f"[green]downloaded[/green] {_esc(r['path'])} [dim]({r['bytes']:,} bytes)[/dim]")
+            elif r["status"] == "exists":
+                console.print(f"[yellow]exists[/yellow]     {_esc(r['path'])} [dim](use --overwrite)[/dim]")
+            else:
+                link = f" {_esc(r['url'])}" if r.get("url") else ""
+                console.print(f"[dim]skipped[/dim]    {_esc(r['title'])}: {_esc(r['reason'])}{link}")
+        console.print(
+            f"\n{data['downloaded']} downloaded, {data['exists']} already present, {data['skipped']} skipped "
+            f"-> {_esc(data['out_dir'])}"
+        )
+
+    _run(state, fetch, render_download)
 
 
 @app.command("feed")

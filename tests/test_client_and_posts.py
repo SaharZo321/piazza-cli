@@ -782,3 +782,42 @@ def test_client_http_3xx_auth_5xx_fresh_nonce_and_session_rotation(logged_in_con
     respx.post("https://piazza.com/logic/api").mock(side_effect=outage_handler)
     with pytest.raises(PiazzaError, match="HTTP 503"):
         posts.search_posts("midterm")
+
+
+@respx.mock
+def test_class_info_handles_structured_office_hours_and_general_information(logged_in_config) -> None:
+    """Regression: Piazza returns office_hours as {uid: {time, location}} for some classes,
+    and general info under `general_information` as a list. `piazza info` used to crash with
+    "expected string or bytes-like object, got 'dict'"."""
+    status = copy.deepcopy(SAMPLE_STATUS)
+    net = status["networks"][0]
+    net["office_hours"] = {
+        "uid_prof": {"time": "Sun 10:00-11:00", "location": "<b>Room 7</b>"},
+        "uid_ta": {"time": "Mon 12:00", "location": ""},
+        "uid_empty": {"time": "", "location": ""},
+    }
+    net["profs"] = [{"id": "uid_ta", "name": "Grace TA", "role": "ta"}]
+    net.pop("general_info", None)
+    net["general_information"] = [{"title": "Grading", "content": "<p>HW 20%, exam 80%</p>"}]
+    net["syllabus"] = ["<p>Week 1</p>", {"unexpected": 1}, None]
+
+    def handle(method: str, params: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        if method == "user.status":
+            return httpx.Response(200, json={"result": status, "error": None})
+        if method == "network.get_users":
+            return httpx.Response(
+                200,
+                json={"result": [u for u in SAMPLE_USERS if u["id"] in params["ids"]], "error": None},
+            )
+        raise AssertionError(f"Unexpected method {method}")
+
+    respx.post("https://piazza.com/logic/api").mock(side_effect=_rpc_router(handle))
+
+    info = courses.get_class_info("cs101")
+    assert info["office_hours_entries"] == [
+        {"id": "uid_prof", "name": "Prof. Turing", "time": "Sun 10:00-11:00", "location": "Room 7"},
+        {"id": "uid_ta", "name": "Grace TA", "time": "Mon 12:00", "location": ""},
+    ]
+    assert info["office_hours"] == "- Prof. Turing: Sun 10:00-11:00 | Room 7\n- Grace TA: Mon 12:00"
+    assert info["general_info"] == "Grading\nHW 20%, exam 80%"
+    assert info["syllabus"] == "Week 1\n\n1"
