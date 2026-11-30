@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -21,7 +22,13 @@ from piazza_cli.formatting import html_to_text
 _RESOURCES_VAR_RE = re.compile(r"\bvar\s+RESOURCES\s*=\s*")
 _UNSAFE_FILENAME_RE = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
 _WINDOWS_RESERVED = frozenset(
-    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"{dev}{n}" for dev in ("com", "lpt") for n in [*map(str, range(1, 10)), "\u00b9", "\u00b2", "\u00b3"]),
+    }
 )
 _EDGE_RE = re.compile(r"^[\s.]+|[\s.]+$")
 _ID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -86,8 +93,10 @@ def summarize_resources(
     section_rank = {str(s["name"]): i for i, s in enumerate(sections)}
     order_rank: dict[str, int] = {}
     for s in sections:
-        for i, rid in enumerate(s.get("ordering") or []):
-            order_rank.setdefault(str(rid), i)
+        ordering = s.get("ordering")
+        if isinstance(ordering, list):
+            for i, rid in enumerate(ordering):
+                order_rank.setdefault(str(rid), i)
 
     out: list[dict[str, Any]] = []
     for r in items:
@@ -187,51 +196,59 @@ def _split_ext(name: str) -> tuple[str, str]:
 def _compose(stem: str, suffix: str, ext: str) -> str:
     budget = _MAX_FILENAME_BYTES - len(suffix.encode("utf-8")) - len(ext.encode("utf-8"))
     stem = _truncate_utf8(stem, budget).rstrip(" .") or "_"
+    # Windows reserves device names (CON, COM1, ...) even with an extension; check the final name.
+    if f"{stem}{suffix}".split(".")[0].rstrip(" ").casefold() in _WINDOWS_RESERVED:
+        stem = _truncate_utf8(f"_{stem}", budget).rstrip(" .")
     return f"{stem}{suffix}{ext}"
+
+
+def _key(name: str) -> str:
+    """Collision key: macOS/Windows treat Unicode-equivalent and case-variant names as the same file."""
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 def safe_filename(name: str, fallback: str) -> str:
     """Make a single, cross-platform-safe file name (no directories, no reserved names, bounded bytes)."""
+    name = unicodedata.normalize("NFC", name.encode("utf-8", "replace").decode("utf-8"))
+    fallback = fallback.encode("utf-8", "replace").decode("utf-8")
     base = _EDGE_RE.sub("", _UNSAFE_FILENAME_RE.sub("_", name.replace("\\", "/").rsplit("/", 1)[-1]))
     if not base:
         base = _EDGE_RE.sub("", _UNSAFE_FILENAME_RE.sub("_", fallback.replace("\\", "/").replace("/", "_")))
     if not base:
         base = "resource"
     stem, ext = _split_ext(base)
-    if stem.split(".")[0].rstrip(" ").lower() in _WINDOWS_RESERVED:
-        stem = f"_{stem}"
     return _compose(stem, "", ext)
 
 
 def assign_filenames(resources: list[dict[str, Any]]) -> dict[str, str]:
     """Map each file resource id to a unique local file name.
 
-    Names depend only on the full class listing (not on which resources are selected), so the same
-    resource always lands at the same path and two resources never share one.
+    Names depend only on the full class listing (not on which resources are selected or how staff
+    order them): among resources sharing a name, the earliest-created keeps the plain name and the
+    rest get an ID suffix. Two resources never share a path.
     """
-    files = [r for r in resources if r["type"] == "file"]
+    files = sorted(
+        (r for r in resources if r["type"] == "file"), key=lambda r: (str(r.get("created") or ""), r["id"])
+    )
     bases = {r["id"]: safe_filename(r["filename"] or r["title"], r["id"]) for r in files}
-    counts: dict[str, int] = {}
-    for name in bases.values():
-        counts[name.lower()] = counts.get(name.lower(), 0) + 1
-    used = {n.lower() for n in bases.values()}
+    used = {_key(n) for n in bases.values()}
     names: dict[str, str] = {}
     claimed: set[str] = set()
     for r in files:
         base = bases[r["id"]]
-        if counts[base.lower()] == 1 or base.lower() not in claimed:
+        if _key(base) not in claimed:
             names[r["id"]] = base
-            claimed.add(base.lower())
+            claimed.add(_key(base))
             continue
         stem, ext = _split_ext(base)
         tag = _ID_SAFE_RE.sub("_", r["id"])[:40] or "dup"
         n = 1
         candidate = _compose(stem, f" ({tag})", ext)
-        while candidate.lower() in used:
+        while _key(candidate) in used:
             n += 1
             candidate = _compose(stem, f" ({tag}-{n})", ext)
-        used.add(candidate.lower())
-        claimed.add(candidate.lower())
+        used.add(_key(candidate))
+        claimed.add(_key(candidate))
         names[r["id"]] = candidate
     return names
 
@@ -280,7 +297,14 @@ def _publish(tmp_name: str, target: Path, *, overwrite: bool) -> bool:
         except FileExistsError:
             return False
         os.close(fd)
-        os.replace(tmp_name, target)
+        try:
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(target)  # never leave an empty placeholder that later reads as "exists"
+            except OSError:
+                pass
+            raise
         return True
     os.unlink(tmp_name)
     return True
@@ -308,7 +332,11 @@ def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name
                 for chunk in response.iter_bytes():
                     fh.write(chunk)
                     size += len(chunk)
-            os.chmod(tmp_name, 0o666 & ~_current_umask())
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_name, 0o666 & ~_current_umask())
+                except OSError:
+                    pass  # e.g. FAT/exFAT/SMB mounts that reject chmod
             published = _publish(tmp_name, target, overwrite=overwrite)
         finally:
             if os.path.lexists(tmp_name):
@@ -354,6 +382,8 @@ def download_resources(
                     entry.update(status="failed", reason=str(exc))
                 except httpx.HTTPError as exc:
                     entry.update(status="failed", reason=f"Network error: {sanitize_http_error(exc)}")
+                except OSError as exc:
+                    entry.update(status="failed", reason=f"Could not write file: {exc.strerror or exc}")
             results.append(entry)
         counts = {s: sum(1 for x in results if x["status"] == s) for s in ("downloaded", "exists", "skipped", "failed")}
         return {"class_alias": cls["alias"], "class_id": cls["id"], "out_dir": str(root), **counts, "results": results}

@@ -116,6 +116,9 @@ def test_safe_filename() -> None:
         assert len(out.encode("utf-8")) <= 180 and not out.endswith((" ", "."))
     assert sf("a" * 400 + ".pdf", "rid").endswith(".pdf")
     assert sf("a" * 149 + " " + "b" * 40, "rid")[-1] not in " ."
+    assert sf("COM\u00b9.pdf", "rid") == "_COM\u00b9.pdf"
+    assert sf("CON" + " " * 173 + "x.pdf", "rid").split(".")[0].rstrip(" ").casefold() != "con"
+    assert sf("bad\ud800.pdf", "rid") == "bad_.pdf"
 
 
 def test_assign_filenames_is_independent_of_selection() -> None:
@@ -127,6 +130,19 @@ def test_assign_filenames_is_independent_of_selection() -> None:
     ]
     names = resources.assign_filenames(items)
     assert names == {"r1": "notes.pdf", "r2": "notes (r3).pdf", "r3": "Notes (r3-2).pdf"}
+    # Staff reordering does not move names; the earliest-created duplicate keeps the plain name.
+    assert resources.assign_filenames(list(reversed(items))) == names
+    dated = [
+        {"id": "new", "type": "file", "filename": "a.pdf", "title": "", "created": "2026-02-01"},
+        {"id": "old", "type": "file", "filename": "a.pdf", "title": "", "created": "2026-01-01"},
+    ]
+    assert resources.assign_filenames(dated) == {"old": "a.pdf", "new": "a (new).pdf"}
+    # Unicode-equivalent names collide on macOS, so they must get distinct names.
+    nfc = [
+        {"id": "p", "type": "file", "filename": "caf\u00e9.pdf", "title": ""},
+        {"id": "q", "type": "file", "filename": "cafe\u0301.pdf", "title": ""},
+    ]
+    assert resources.assign_filenames(nfc) == {"p": "caf\u00e9.pdf", "q": "caf\u00e9 (q).pdf"}
 
 
 @respx.mock
@@ -246,6 +262,13 @@ def test_download_failures_are_per_item_and_leave_no_partial_files(logged_in_con
     assert data["failed"] == 3
     assert list(out.iterdir()) == []
 
+    # A local write error on one file is a per-file failure, not a batch abort.
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    (out / "passwd").mkdir()
+    data = resources.download_resources("cs101", out, ids=["r_hw1"], overwrite=True)
+    assert data["results"][0]["status"] == "failed" and "Could not write" in data["results"][0]["reason"]
+    assert sorted(p.name for p in out.iterdir()) == ["passwd"]
+
 
 @respx.mock
 def test_stream_get_redirect_and_status_rules(logged_in_config) -> None:
@@ -264,6 +287,19 @@ def test_stream_get_redirect_and_status_rules(logged_in_config) -> None:
     )
     respx.get("https://piazza.com/nolocation").mock(return_value=httpx.Response(302))
     respx.get("https://piazza.com/empty").mock(return_value=httpx.Response(204))
+    respx.get("https://piazza.com/partial").mock(
+        return_value=httpx.Response(206, content=b"abc", headers={"Content-Range": "bytes 0-2/10"})
+    )
+    respx.get("https://piazza.com/home").mock(return_value=httpx.Response(302, headers={"Location": "/"}))
+    respx.get("https://piazza.com/unauthorized").mock(return_value=httpx.Response(401))
+    # Leaves Piazza, then bounces back: cookies must stay off for the rest of the chain.
+    respx.get("https://piazza.com/out").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://evil.example.net/x"})
+    )
+    respx.get("https://evil.example.net/x").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://piazza.com/back"})
+    )
+    back = respx.get("https://piazza.com/back").mock(return_value=httpx.Response(200, content=b"x"))
     respx.get("https://piazza.com/forbidden").mock(return_value=httpx.Response(403))
 
     with PiazzaClient.from_config() as c:
@@ -272,12 +308,17 @@ def test_stream_get_redirect_and_status_rules(logged_in_config) -> None:
         assert "Cookie" not in other_port.calls.last.request.headers
         with pytest.raises(AuthError), c.stream_get("/login-redirect"):
             pass
-        for path in ("/downgrade", "/nolocation", "/empty"):
+        with c.stream_get("/out") as r:
+            r.read()
+        assert "Cookie" not in back.calls.last.request.headers
+        for path in ("/downgrade", "/nolocation", "/empty", "/partial", "/home"):
             with pytest.raises(PiazzaError), c.stream_get(path):
                 pass
         with pytest.raises(AuthError), c.stream_get("/forbidden"):
             pass
         with pytest.raises(PiazzaError), c.stream_get("/forbidden", forbidden_is_auth=False):
+            pass
+        with pytest.raises(AuthError), c.stream_get("/unauthorized", forbidden_is_auth=False):
             pass
 
 
@@ -306,3 +347,13 @@ def test_cli_resources_list_download_and_usage(logged_in_config, tmp_path: Path,
     for argv in (["-d", "all,r_hw1"], ["--overwrite"], ["-s", "nope"], ["-s", ""]):
         res = runner.invoke(app, ["resources", "cs101", "--json", *argv])
         assert res.exit_code == 2, argv
+
+
+def test_summarize_tolerates_malformed_sections_and_links() -> None:
+    raw = {"config": {"resource_sections": [{"name": "s", "title": "S", "ordering": 5}, "junk"]}}
+    items = [
+        {"id": "a", "subject": "A", "config": {"resource_type": "link", "section": "s"}, "content": "https://[bad"},
+        {"id": "b", "subject": "B", "config": {"resource_type": "link", "section": "s"}, "content": "https://"},
+    ]
+    out = resources.summarize_resources("nid", raw, items, base_url="https://piazza.com")
+    assert [(r["id"], r["url"], r["section_title"]) for r in out] == [("a", "", "S"), ("b", "", "S")]

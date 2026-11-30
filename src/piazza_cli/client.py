@@ -628,7 +628,7 @@ class PiazzaClient:
     # --- Plain HTTP (non-RPC) pages and files ------------------------------------------
 
     _MAX_REDIRECTS = 5
-    _LOGIN_PATH_RE = re.compile(r"(?:^/$|login|signup|sign_in|/account/)", re.I)
+    _LOGIN_PATH_RE = re.compile(r"(?:login|signup|sign_in|sign_up)", re.I)
 
     def _is_piazza_origin(self, url: str) -> bool:
         try:
@@ -653,21 +653,24 @@ class PiazzaClient:
         """Stream a GET, following redirects manually.
 
         Session cookies are only ever sent to (and accepted from) the exact Piazza origin; other hops
-        go through a separate cookie-less client. Only a 2xx final response is yielded.
+        go through a separate cookie-less client. Only a complete 200 response is yielded.
         """
         url = urljoin(self.base_url + "/", path_or_url)
+        # Once a redirect chain leaves the Piazza origin, never attach session cookies again.
+        same_origin = True
         for _ in range(self._MAX_REDIRECTS + 1):
-            same_origin = self._is_piazza_origin(url)
+            same_origin = same_origin and self._is_piazza_origin(url)
             headers = {"Accept": accept, "User-Agent": "Mozilla/5.0 (compatible; piazza-cli)"}
             try:
-                request_path = urlparse(url).path or "/"
-                if same_origin:
-                    ordered = self._matching_cookies_for(request_path)
-                    if ordered:
-                        headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
                 request = httpx.Request("GET", url, headers=headers)
             except (ValueError, httpx.InvalidURL) as exc:
                 raise PiazzaError("Piazza returned an invalid download URL.") from exc
+            # Match cookies against the normalized path httpx will actually send.
+            request_path = request.url.path or "/"
+            if same_origin:
+                ordered = self._matching_cookies_for(request_path)
+                if ordered:
+                    request.headers["Cookie"] = "; ".join(f"{c.name}={c.value}" for c in ordered)
             sender = self._client if same_origin else self._external_http()
             response = sender.send(request, stream=True)
             try:
@@ -687,19 +690,23 @@ class PiazzaClient:
                         raise PiazzaError("Piazza redirected to an unsupported URL scheme.")
                     if urlparse(url).scheme == "https" and next_parsed.scheme != "https":
                         raise PiazzaError("Refusing to follow a redirect from HTTPS to plain HTTP.")
-                    if self._is_piazza_origin(next_url) and self._LOGIN_PATH_RE.search(next_parsed.path or "/"):
+                    if self._is_piazza_origin(next_url) and self._LOGIN_PATH_RE.search(next_parsed.path or ""):
                         raise AuthError(
                             "Piazza redirected to its sign-in page; your session may have expired. "
                             "Run `piazza auth login` to sign in again."
                         )
+                    if same_origin and self._is_piazza_origin(next_url) and (next_parsed.path or "/") == "/":
+                        raise PiazzaError("Piazza redirected to its home page (no access to this page or file).")
                     url = next_url
                     continue
-                if response.status_code in (401, 403) and same_origin and forbidden_is_auth:
+                if same_origin and (
+                    response.status_code == 401 or (response.status_code == 403 and forbidden_is_auth)
+                ):
                     raise AuthError(
                         f"Piazza rejected the session (HTTP {response.status_code}). "
                         "Run `piazza auth login` to sign in again."
                     )
-                if not 200 <= response.status_code < 300 or response.status_code == 204:
+                if response.status_code != 200:
                     where = "Piazza" if same_origin else "The download host"
                     raise PiazzaError(f"{where} returned HTTP {response.status_code}.")
                 yield response
