@@ -535,31 +535,34 @@ class PiazzaClient:
             raise PiazzaError(f"Unexpected Piazza response shape for {method} (missing 'result').")
 
         if response.status_code == 200:
-            # Refresh live auth cookies from the jar (pruning any cookies that expired between calls).
-            current_auth: dict[str, str] = {}
-            for name in ("session_id", "piazza_session"):
-                live_val = self._best_cookie_value(name, "/logic/api")
-                if live_val is not None:
-                    self.cookies[name] = live_val
-                    current_auth[name] = live_val
-                else:
-                    self.cookies.pop(name, None)
-
-            current_records = self.export_auth_cookie_records()
-            if self._persist_cookies and (
-                current_auth != self._persisted_auth_cookies or current_records != self._persisted_cookie_records
-            ):
-                if persist_rotated_cookies(
-                    self.cookies,
-                    expected_origin=self.base_url,
-                    expected_previous_auth_cookies=self._persisted_auth_cookies,
-                    expected_previous_cookie_records=self._persisted_cookie_records,
-                    cookie_records=current_records,
-                ):
-                    self._persisted_auth_cookies = current_auth
-                    self._persisted_cookie_records = current_records
+            self._persist_live_auth_cookies()
 
         return body.get("result")
+
+    def _persist_live_auth_cookies(self) -> None:
+        """Refresh live auth cookies from the jar and persist them if Piazza rotated them."""
+        current_auth: dict[str, str] = {}
+        for name in ("session_id", "piazza_session"):
+            live_val = self._best_cookie_value(name, "/logic/api")
+            if live_val is not None:
+                self.cookies[name] = live_val
+                current_auth[name] = live_val
+            else:
+                self.cookies.pop(name, None)
+
+        current_records = self.export_auth_cookie_records()
+        if self._persist_cookies and (
+            current_auth != self._persisted_auth_cookies or current_records != self._persisted_cookie_records
+        ):
+            if persist_rotated_cookies(
+                self.cookies,
+                expected_origin=self.base_url,
+                expected_previous_auth_cookies=self._persisted_auth_cookies,
+                expected_previous_cookie_records=self._persisted_cookie_records,
+                cookie_records=current_records,
+            ):
+                self._persisted_auth_cookies = current_auth
+                self._persisted_cookie_records = current_records
 
     # --- High-level RPC wrappers -------------------------------------------------------
 
@@ -675,8 +678,10 @@ class PiazzaClient:
             response = sender.send(request, stream=True)
             try:
                 self.last_status_code = response.status_code
-                if same_origin:
+                if same_origin and response.headers.get_list("set-cookie"):
                     self._sync_rotated_cookies(response, request_path)
+                    if response.status_code < 400:
+                        self._persist_live_auth_cookies()
                 if 300 <= response.status_code < 400:
                     location = response.headers.get("location")
                     if not location:

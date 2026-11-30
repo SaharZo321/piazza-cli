@@ -159,7 +159,7 @@ def _filter_section(
     exact = {name for name, title in known if needle in (name.lower(), title.lower())}
     matched = exact or {name for name, title in known if needle in name.lower() or needle in title.lower()}
     if not matched:
-        titles = sorted({title for _, title in known})
+        titles = sorted({title for _, title in known if title})
         raise ValueError(f"No resource section matches {section!r}. Sections: {', '.join(titles) or '(none)'}.")
     return [r for r in resources if r["section"] in matched]
 
@@ -323,6 +323,11 @@ def _publish(tmp_name: str, target: Path, *, overwrite: bool) -> bool:
     return True
 
 
+def _fs_text(path: Path) -> str:
+    """Path as printable text (non-UTF-8 bytes in local paths would break JSON output)."""
+    return os.fsdecode(path).encode("utf-8", "replace").decode("utf-8")
+
+
 def _looks_like_html(response: httpx.Response) -> bool:
     ctype = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     return ctype in ("text/html", "application/xhtml+xml")
@@ -330,14 +335,18 @@ def _looks_like_html(response: httpx.Response) -> bool:
 
 def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name: str, overwrite: bool) -> dict[str, Any]:
     target = root / name  # never resolved: an existing symlink is replaced, not followed
-    entry: dict[str, Any] = {"path": str(target)}
+    entry: dict[str, Any] = {"path": _fs_text(target)}
     dir_conflict = {**entry, "status": "failed", "reason": "A directory already exists at this path."}
     if os.path.isdir(target) and not os.path.islink(target):
         return dir_conflict
-    if os.path.lexists(target) and not overwrite:
+    # A zero-byte regular file is a leftover from an interrupted run (no resource is empty): refetch it.
+    leftover = os.path.isfile(target) and not os.path.islink(target) and os.path.getsize(target) == 0
+    if os.path.lexists(target) and not overwrite and not leftover:
         return {**entry, "status": "exists"}
     with c.stream_get(resource_download_path(nid, r["id"]), forbidden_is_auth=False) as response:
-        if _looks_like_html(response) and not name.lower().endswith((".htm", ".html")):
+        # An HTML body is only trusted as the file when it is named .html AND served as a named file.
+        served_as_file = "filename" in response.headers.get("content-disposition", "").lower()
+        if _looks_like_html(response) and not (name.lower().endswith((".htm", ".html")) and served_as_file):
             raise PiazzaError(
                 "Piazza returned a web page instead of the file (no access, or the session expired)."
             )
@@ -353,7 +362,7 @@ def _download_one(c: PiazzaClient, nid: str, r: dict[str, Any], root: Path, name
                     os.chmod(tmp_name, 0o666 & ~_current_umask())
                 except OSError:
                     pass  # e.g. FAT/exFAT/SMB mounts that reject chmod
-            published = _publish(tmp_name, target, overwrite=overwrite)
+            published = _publish(tmp_name, target, overwrite=overwrite or leftover)
         finally:
             if os.path.lexists(tmp_name):
                 os.unlink(tmp_name)
@@ -404,7 +413,7 @@ def download_resources(
                     entry.update(status="failed", reason=f"Could not write file: {exc.strerror or exc}")
             results.append(entry)
         counts = {s: sum(1 for x in results if x["status"] == s) for s in ("downloaded", "exists", "skipped", "failed")}
-        return {"class_alias": cls["alias"], "class_id": cls["id"], "out_dir": str(root), **counts, "results": results}
+        return {"class_alias": cls["alias"], "class_id": cls["id"], "out_dir": _fs_text(root), **counts, "results": results}
 
     if client is not None:
         return _go(client)

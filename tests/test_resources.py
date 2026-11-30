@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -395,11 +397,11 @@ def test_round3_edge_cases(logged_in_config, tmp_path: Path, monkeypatch: pytest
     def _locked(*_a: Any, **_k: Any) -> None:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(resources.os, "replace", _locked)
-    got = resources.download_resources("cs101", out, ids=["r_lec1"], overwrite=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(resources.os, "replace", _locked)
+        got = resources.download_resources("cs101", out, ids=["r_lec1"], overwrite=True)
     assert got["results"][0]["status"] == "failed" and "Could not write" in got["results"][0]["reason"]
     assert sorted(p.name for p in out.iterdir()) == ["passwd"]
-    monkeypatch.undo()
 
     # Cookie path matching uses the percent-encoded path actually sent.
     route = respx.get("https://piazza.com/course%201/x").mock(return_value=httpx.Response(200, content=b"x"))
@@ -408,3 +410,57 @@ def test_round3_edge_cases(logged_in_config, tmp_path: Path, monkeypatch: pytest
         with c.stream_get("/course%201/x") as r:
             r.read()
     assert "scoped=v" in route.calls.last.request.headers["Cookie"]
+
+
+@respx.mock
+def test_round4_edge_cases(logged_in_config, tmp_path: Path) -> None:
+    from piazza_cli.config import load_config
+
+    items = copy.deepcopy(RAW_RESOURCES)
+    items.append(
+        {"subject": "Syllabus", "id": "r_html", "config": {"resource_type": "file", "section": "general"},
+         "content": "syllabus.html", "created": "2026-09-01T00:00:00Z"}
+    )
+    respx.post("https://piazza.com/logic/api").mock(side_effect=_mock_rpc(_status()))
+    # The course page rotates the session cookie; it must be persisted to the config file.
+    respx.get(COURSE_PAGE).mock(
+        return_value=httpx.Response(
+            200, text=_page(items), headers={"Set-Cookie": "session_id=rotated-456; Path=/; Secure"}
+        )
+    )
+    html_route = respx.get(f"{BASE}/r_html")
+    out = tmp_path / "out"
+
+    # An HTML error page is not trusted even for a .html file unless served as a named file.
+    html_route.mock(return_value=httpx.Response(200, text="<p>denied</p>", headers={"Content-Type": "text/html"}))
+    got = resources.download_resources("cs101", out, ids=["r_html"])
+    assert got["results"][0]["status"] == "failed"
+    assert load_config().cookies.get("session_id") == "rotated-456"
+
+    html_route.mock(
+        return_value=httpx.Response(
+            200,
+            text="<h1>Syllabus</h1>",
+            headers={"Content-Type": "text/html", "Content-Disposition": 'inline; filename="syllabus.html"'},
+        )
+    )
+    got = resources.download_resources("cs101", out, ids=["r_html"])
+    assert got["results"][0]["status"] == "downloaded"
+    assert (out / "syllabus.html").read_text() == "<h1>Syllabus</h1>"
+
+    # A zero-byte leftover from an interrupted run is refetched instead of reported as "exists".
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    (out / "passwd").write_bytes(b"")
+    got = resources.download_resources("cs101", out, ids=["r_hw1"])
+    assert got["results"][0]["status"] == "downloaded" and (out / "passwd").read_bytes() == b"hw"
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="needs a filesystem that allows non-UTF-8 names")
+@respx.mock
+def test_non_utf8_output_dir_still_prints_json(logged_in_config, tmp_path: Path) -> None:
+    _mock_listing()
+    respx.get(f"{BASE}/r_hw1").mock(return_value=httpx.Response(200, content=b"hw"))
+    out = Path(os.fsdecode(os.fsencode(str(tmp_path)) + b"/bad\xff"))
+    res = runner.invoke(app, ["resources", "cs101", "-d", "r_hw1", "-o", str(out), "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["downloaded"] == 1
